@@ -649,32 +649,41 @@ export class ShopifyService {
         isDataChanged: true,
       });
 
-      // Preserve Master Catalog fields when local edits (e.g. CSV upload) are waiting to be pushed
+      // Preserve existing Master Catalog product details (title, description, brand, images, base price).
+      // Only backfill missing empty fields so background polling never overwrites Master Catalog data.
       if (!hasOutOfSyncChannel && !hasDirtyVariant) {
-        if (shopifyProduct.title && shopifyProduct.title.trim()) {
+        let canonicalChanged = false;
+        if ((!canonicalProduct.title || canonicalProduct.title === 'Untitled Product') && shopifyProduct.title && shopifyProduct.title.trim()) {
           canonicalProduct.title = shopifyProduct.title.trim();
+          canonicalChanged = true;
         }
-        if (shopifyProduct.body_html !== undefined) {
+        if (!canonicalProduct.description && shopifyProduct.body_html) {
           canonicalProduct.description = shopifyProduct.body_html;
+          canonicalChanged = true;
         }
-        if (shopifyProduct.vendor) {
+        if (!canonicalProduct.brand && shopifyProduct.vendor) {
           canonicalProduct.brand = shopifyProduct.vendor;
+          canonicalChanged = true;
         }
-        if (shopifyProduct.product_type) {
+        if ((!canonicalProduct.category || canonicalProduct.category === 'General') && shopifyProduct.product_type) {
           canonicalProduct.category = shopifyProduct.product_type;
+          canonicalChanged = true;
         }
-        // Preserve Master Base Retail Price. Do not overwrite existing platform base price with Shopify store price.
         if ((!canonicalProduct.defaultRetailPrice || canonicalProduct.defaultRetailPrice <= 0) && variants[0]?.price) {
           canonicalProduct.defaultRetailPrice = parseFloat(variants[0].price) || 0;
+          canonicalChanged = true;
         }
-        if (images.length > 0) {
+        if ((!canonicalProduct.images || canonicalProduct.images.length === 0) && images.length > 0) {
           canonicalProduct.images = images;
+          canonicalChanged = true;
         }
-        if (tags.length > 0) {
+        if ((!canonicalProduct.tags || canonicalProduct.tags.length === 0) && tags.length > 0) {
           canonicalProduct.tags = tags;
+          canonicalChanged = true;
         }
-        canonicalProduct.totalVariants = variants.length || canonicalProduct.totalVariants;
-        await canonicalProduct.save();
+        if (canonicalChanged) {
+          await canonicalProduct.save();
+        }
       }
     }
 
@@ -739,7 +748,21 @@ export class ShopifyService {
         existingChProd?.syncStatus === SyncStatus.OUT_OF_SYNC
       );
 
-      // Upsert ChannelProduct
+      // Respect recent store-level pricing/stock snapshots so eventual-consistency Shopify reads do not revert recent Inventory pushes
+      const priorSnap = (existingMapping as any)?.lastPricingSnapshot;
+      const withinSnapGrace = Boolean(
+        priorSnap?.syncedAt && Date.now() - new Date(priorSnap.syncedAt).getTime() < 5 * 60 * 1000
+      );
+      const effectiveChannelPrice =
+        withinSnapGrace && typeof priorSnap?.finalStorePrice === 'number'
+          ? priorSnap.finalStorePrice
+          : price;
+      const effectiveChannelQty =
+        withinSnapGrace && typeof priorSnap?.stock === 'number'
+          ? priorSnap.stock
+          : qty;
+
+      // Upsert ChannelProduct while preserving saved pricing metadata inside rawPayload
       const channelProd = await ChannelProduct.findOneAndUpdate(
         {
           organizationId,
@@ -752,12 +775,16 @@ export class ShopifyService {
           title: `${safeTitle}${variants.length > 1 && v.title && v.title !== 'Default Title' ? ` - ${v.title}` : ''}`,
           sku: vSku,
           barcode: v.barcode || '',
-          price,
-          inventoryQuantity: qty,
+          price: effectiveChannelPrice,
+          inventoryQuantity: effectiveChannelQty,
           status: ChannelProductStatus.ACTIVE,
           syncStatus: hasPendingLocalChanges ? SyncStatus.OUT_OF_SYNC : SyncStatus.SYNCED,
           lastSyncedAt: new Date(),
-          rawPayload: { product: shopifyProduct, variant: v },
+          rawPayload: {
+            ...(existingChProd?.rawPayload || {}),
+            product: shopifyProduct,
+            variant: v,
+          },
         },
         { upsert: true, new: true }
       );
@@ -776,18 +803,26 @@ export class ShopifyService {
           weight: typeof v.weight === 'number' ? v.weight : 0,
         });
       } else if (!hasPendingLocalChanges) {
-        // Synchronize updated properties from Shopify to Canonical Variant
-        // Preserve Variant Base Retail Price. Do not overwrite existing platform base price with Shopify store price.
+        // Preserve existing platform Master variant retailPrice, costPrice, profit, and shippingCharge.
+        let varUpdated = false;
         if ((!canonicalVariant.retailPrice || canonicalVariant.retailPrice <= 0) && price > 0) {
           canonicalVariant.retailPrice = price;
+          varUpdated = true;
         }
-        if (v.barcode) canonicalVariant.barcode = v.barcode;
-        if (v.title && v.title !== 'Default Title') canonicalVariant.title = v.title;
-        if (typeof v.weight === 'number') canonicalVariant.weight = v.weight;
-        await canonicalVariant.save();
+        if (!canonicalVariant.barcode && v.barcode) {
+          canonicalVariant.barcode = v.barcode;
+          varUpdated = true;
+        }
+        if (!canonicalVariant.title && v.title && v.title !== 'Default Title') {
+          canonicalVariant.title = v.title;
+          varUpdated = true;
+        }
+        if (varUpdated) {
+          await canonicalVariant.save();
+        }
       }
 
-      // Upsert InventoryItem ONLY if missing or no local Master Catalog changes are pending
+      // Create InventoryItem ONLY if missing; never overwrite existing platform Master trackedStock during background polling
       if (!existingInv) {
         await InventoryItem.findOneAndUpdate(
           {
@@ -802,11 +837,6 @@ export class ShopifyService {
           },
           { upsert: true, new: true }
         );
-      } else if (!hasPendingLocalChanges) {
-        existingInv.sku = canonicalVariant.sku;
-        existingInv.trackedStock = qty;
-        existingInv.availableToAllocate = Math.max(0, qty - (existingInv.reservedStock || 0) - (existingInv.safetyStock || 0));
-        await existingInv.save();
       }
 
 

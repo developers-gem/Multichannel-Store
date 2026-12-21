@@ -176,6 +176,7 @@ export class EbayIngestionService {
       syncStatus: !isLiveActive || wasOutOfSync ? SyncStatus.OUT_OF_SYNC : SyncStatus.SYNCED,
       lastSyncedAt: new Date(),
       rawPayload: {
+        ...(channelProduct?.rawPayload || {}),
         ebayItem: ebayItem.raw || ebayItem,
         images,
         description,
@@ -254,9 +255,8 @@ export class EbayIngestionService {
       isNewProduct = true;
       logger.info(`[eBay Ingestion] Created new CanonicalProduct "${title}" (SKU: ${cleanSku})`);
     } else if (!wasOutOfSync) {
-      // Sync description, or images if canonical product had empty fields (skip when local changes await push)
+      // Backfill missing description/images only; never overwrite existing Master Catalog details during polling
       let canonicalChanged = false;
-      // Preserve Master Base Retail Price. Do not overwrite existing platform base price with eBay store price.
       if ((!canonicalProduct.defaultRetailPrice || canonicalProduct.defaultRetailPrice <= 0) && price > 0) {
         canonicalProduct.defaultRetailPrice = price;
         canonicalChanged = true;
@@ -265,7 +265,7 @@ export class EbayIngestionService {
         canonicalProduct.title = title;
         canonicalChanged = true;
       }
-      if (description && canonicalProduct.description !== description) {
+      if (!canonicalProduct.description && description) {
         canonicalProduct.description = description;
         canonicalChanged = true;
       }
@@ -304,12 +304,12 @@ export class EbayIngestionService {
       logger.info(`[eBay Ingestion] Created ProductVariant for SKU ${cleanSku}`);
     } else if (!variant.isDataChanged && !wasOutOfSync) {
       let varChanged = false;
-      // Preserve Variant Base Retail Price. Do not overwrite existing platform base price with eBay store price.
+      // Preserve existing Master Variant price & title
       if ((!variant.retailPrice || variant.retailPrice <= 0) && price > 0) {
         variant.retailPrice = price;
         varChanged = true;
       }
-      if (title && variant.title !== title) {
+      if (!variant.title && title) {
         variant.title = title;
         varChanged = true;
       }
@@ -318,7 +318,7 @@ export class EbayIngestionService {
       }
     }
 
-    // 4. Ensure InventoryItem exists and tracks stock
+    // 4. Ensure InventoryItem exists (never overwrite existing platform Master trackedStock during background polling)
     let invItem = await InventoryItem.findOne({
       organizationId,
       canonicalVariantId: variant._id,
@@ -347,34 +347,7 @@ export class EbayIngestionService {
           reason: `Ingested from eBay item ${listingId || cleanSku}`,
         });
       }
-    } else if (!invItem.isDataChanged && !variant.isDataChanged && !wasOutOfSync) {
-      // Update inventory level if changed (skip if Master Catalog has unpushed edits)
-      if (invItem.trackedStock !== quantity) {
-        const diff = quantity - invItem.trackedStock;
-        const prevStock = invItem.trackedStock;
-        invItem.trackedStock = quantity;
-        invItem.availableToAllocate = Math.max(0, quantity - (invItem.reservedStock || 0) - (invItem.safetyStock || 0));
-        await invItem.save();
-
-        await InventoryMovement.create({
-          organizationId,
-          canonicalVariantId: variant._id,
-          changeType: InventoryChangeType.RECONCILIATION,
-          quantityChanged: diff,
-          previousTrackedStock: prevStock,
-          newTrackedStock: quantity,
-          reason: `Synchronized stock from eBay (${prevStock} -> ${quantity})`,
-        });
-
-        await NotificationService.notifyProductModified({
-          organizationId,
-          productTitle: title,
-          source: 'eBay',
-          channelType: ChannelType.EBAY,
-          changesSummary: `Stock level updated from ${prevStock} to ${quantity}`,
-        });
-      }
-    } else if (channelProduct && channelProduct.syncStatus !== SyncStatus.OUT_OF_SYNC && isLiveActive) {
+    } else if (wasOutOfSync && channelProduct && channelProduct.syncStatus !== SyncStatus.OUT_OF_SYNC && isLiveActive) {
       channelProduct.syncStatus = SyncStatus.OUT_OF_SYNC;
       await channelProduct.save();
     }
@@ -389,6 +362,26 @@ export class EbayIngestionService {
     });
 
     if (mapping) {
+      // Preserve recent store-level pricing/stock snapshots against stale eBay polling reads
+      const ebaySnap = (mapping as any).lastPricingSnapshot;
+      const withinEbaySnapGrace = Boolean(
+        ebaySnap?.syncedAt && Date.now() - new Date(ebaySnap.syncedAt).getTime() < 5 * 60 * 1000
+      );
+      if (withinEbaySnapGrace && channelProduct) {
+        let snapPreserved = false;
+        if (typeof ebaySnap.finalStorePrice === 'number' && channelProduct.price !== ebaySnap.finalStorePrice) {
+          channelProduct.price = ebaySnap.finalStorePrice;
+          snapPreserved = true;
+        }
+        if (typeof ebaySnap.stock === 'number' && channelProduct.inventoryQuantity !== ebaySnap.stock) {
+          channelProduct.inventoryQuantity = ebaySnap.stock;
+          snapPreserved = true;
+        }
+        if (snapPreserved && typeof channelProduct.save === 'function') {
+          await channelProduct.save();
+        }
+      }
+
       if (mapping.status === MappingStatus.UNMAPPED) {
         logger.info(`[eBay Ingestion] Preserving UNMAPPED status for SKU ${cleanSku} without auto-remapping.`);
       } else {

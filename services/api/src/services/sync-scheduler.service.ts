@@ -128,7 +128,7 @@ export class SyncSchedulerService {
         .populate('channelProductId');
 
       const { host, token } = await EbayService.getValidCredentials(conn);
-      const { marketplaceId } = EbayService.resolveMarketplace(conn);
+      const { marketplaceId, currency, siteId } = EbayService.resolveMarketplace(conn);
 
       for (const mapping of mappings) {
         const variant: any = mapping.canonicalVariantId;
@@ -156,7 +156,11 @@ export class SyncSchedulerService {
           continue;
         }
 
-        const currentStock = invItem?.availableToAllocate ?? 0;
+        // Preserve store-specific stock override from Inventory sync if saved in lastPricingSnapshot
+        const snapshotStock = typeof (mapping as any).lastPricingSnapshot?.stock === 'number'
+          ? (mapping as any).lastPricingSnapshot.stock
+          : undefined;
+        const currentStock = snapshotStock !== undefined ? snapshotStock : (invItem?.availableToAllocate ?? 0);
         const resolved = resolveMappingPricing({
           variant,
           product: canonicalProduct,
@@ -172,26 +176,24 @@ export class SyncSchedulerService {
         const priceChanged = mapping.syncPrice && currentPrice > 0 && Math.abs((chProd.price || 0) - currentPrice) > 0.009;
 
         if (stockChanged || priceChanged) {
-          const images = (canonicalProduct?.images || [])
-            .map((img: any) => (typeof img === 'string' ? img : img.url))
-            .filter(Boolean);
-
           const existingListingId = chProd.externalListingId || (chProd.externalProductId && /^\d+$/.test(chProd.externalProductId) ? chProd.externalProductId : undefined);
+          const targetQty = stockChanged || !mapping.syncInventory ? currentStock : chProd.inventoryQuantity;
+          const targetPrc = priceChanged || !mapping.syncPrice ? currentPrice : (chProd.price || currentPrice);
 
-          const setResult = await EbayService.setInventoryItem(host, token, chProd.sku, {
-            title: canonicalProduct?.title || variant.title,
-            description: canonicalProduct?.description || variant.title,
-            quantity: stockChanged || !mapping.syncInventory ? currentStock : chProd.inventoryQuantity,
-            price: priceChanged || !mapping.syncPrice ? currentPrice : (chProd.price || currentPrice),
-            images,
-            brand: canonicalProduct?.brand || 'Generic',
-            marketplaceId,
+          // Push ONLY stock and final price on background sync (do not overwrite title, description, or images)
+          const setResult = await EbayService.updatePriceAndInventory(host, token, {
+            sku: chProd.sku,
             listingId: existingListingId,
+            quantity: targetQty,
+            price: targetPrc,
+            marketplaceId,
+            currency,
+            siteId,
           });
 
           if (setResult?.success) {
-            chProd.inventoryQuantity = currentStock;
-            chProd.price = currentPrice;
+            chProd.inventoryQuantity = targetQty;
+            chProd.price = targetPrc;
             chProd.lastSyncedAt = new Date();
             if (setResult.listingId) {
               chProd.externalListingId = setResult.listingId;
@@ -205,12 +207,12 @@ export class SyncSchedulerService {
               markupPercent: resolved.feePercent,
               vatEnabled: resolved.pricing.vatEnabled,
               vatRate: resolved.pricing.vatRate,
-              finalStorePrice: currentPrice,
-              stock: currentStock,
+              finalStorePrice: targetPrc,
+              stock: targetQty,
               syncedAt: new Date(),
             };
             await mapping.save();
-            logger.info(`SyncScheduler: Auto-pushed updated stock (${currentStock}) & price (${currentPrice}) to eBay for SKU ${chProd.sku}`);
+            logger.info(`SyncScheduler: Auto-pushed updated stock (${targetQty}) & price (${targetPrc}) to eBay for SKU ${chProd.sku}`);
           } else if (setResult?.isEnded) {
             chProd.status = ChannelProductStatus.ENDED;
             chProd.syncStatus = SyncStatus.OUT_OF_SYNC;
@@ -283,7 +285,11 @@ export class SyncSchedulerService {
           continue;
         }
 
-        const currentStock = invItem?.availableToAllocate ?? 0;
+        // Preserve store-specific stock override from Inventory sync if saved in lastPricingSnapshot
+        const snapshotStock = typeof (mapping as any).lastPricingSnapshot?.stock === 'number'
+          ? (mapping as any).lastPricingSnapshot.stock
+          : undefined;
+        const currentStock = snapshotStock !== undefined ? snapshotStock : (invItem?.availableToAllocate ?? 0);
         const resolved = resolveMappingPricing({
           variant,
           product: canonicalProduct,

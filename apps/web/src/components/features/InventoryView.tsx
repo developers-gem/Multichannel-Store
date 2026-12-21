@@ -207,6 +207,9 @@ export function InventoryView({ channelId }: { channelId?: string }) {
       const res: any = await api.get(`/inventory?limit=250${qs}`);
       return res.data || [];
     },
+    staleTime: 0,
+    refetchOnMount: 'always',
+    refetchOnWindowFocus: true,
   });
 
   // Fetch Movements for Ledger tab
@@ -220,10 +223,12 @@ export function InventoryView({ channelId }: { channelId?: string }) {
     enabled: activeTab === 'movements',
   });
 
-  // Mutation for Adjust / Edit details
+  // Mutation for Adjust / Edit details (store-scoped preservation)
   const adjustMutation = useMutation({
     mutationFn: async ({ variantId, payload }: { variantId: string; payload: any }) => {
-      const body = channelId ? { ...payload, channelConnectionId: channelId } : payload;
+      const body = channelId
+        ? { ...payload, channelConnectionId: channelId, storeOnly: true, updateMasterCatalog: false }
+        : { ...payload, storeOnly: true, updateMasterCatalog: false };
       const res: any = await api.post(`/inventory/${variantId}/adjust`, body);
       return res.data;
     },
@@ -251,8 +256,9 @@ export function InventoryView({ channelId }: { channelId?: string }) {
       });
       return res.data || res;
     },
-    onSuccess: (data: any) => {
-      queryClient.invalidateQueries({ queryKey: ['inventory-items'] });
+    onSuccess: async (data: any) => {
+      await queryClient.invalidateQueries({ queryKey: ['inventory-items'] });
+      await queryClient.refetchQueries({ queryKey: ['inventory-items'] });
       queryClient.invalidateQueries({ queryKey: ['inventory-movements'] });
       queryClient.invalidateQueries({ queryKey: ['canonical-products'] });
       queryClient.invalidateQueries({ queryKey: ['product-mappings'] });
@@ -261,7 +267,6 @@ export function InventoryView({ channelId }: { channelId?: string }) {
       queryClient.invalidateQueries({ queryKey: ['dashboard-metrics'] });
       const results = data?.results || [];
       const failedResults = results.filter((r: any) => r.status === 'FAILED');
-      const anyExpanded = results.some((r: any) => r.platformStockUpdated);
 
       if (failedResults.length > 0) {
         const errDetails = failedResults
@@ -270,10 +275,9 @@ export function InventoryView({ channelId }: { channelId?: string }) {
         setSyncErrorBanner(`Some channel syncs failed: ${errDetails}`);
         setSyncSuccessBanner(null);
       } else {
-        const msg = anyExpanded
-          ? 'Channels synchronized! Platform master stock was updated to match higher channel allocation.'
-          : 'Channels synchronized! Channel stock updated without altering platform master warehouse stock.';
-        setSyncSuccessBanner(msg);
+        setSyncSuccessBanner(
+          'Store stock & final price updated permanently! Platform original stock and price remain untouched.'
+        );
         setSyncErrorBanner(null);
       }
       setSyncItem(null);
@@ -572,7 +576,9 @@ export function InventoryView({ channelId }: { channelId?: string }) {
         {
           channelConnectionId: ch.connectionId,
           channelType: ch.channelType,
-          stock: syncItem.availableToAllocate,
+          stock: typeof ch.previousStock === 'number' && !syncItem.isDataChanged
+            ? ch.previousStock
+            : syncItem.availableToAllocate,
           costPrice: typeof syncItem.costPrice === 'number' ? syncItem.costPrice : (ch.previousCostPrice ?? 0),
           profit: typeof syncItem.profit === 'number' ? syncItem.profit : ch.previousProfit,
           basePrice: typeof syncItem.retailPrice === 'number' ? syncItem.retailPrice : (ch.previousBasePrice ?? 0),
@@ -601,7 +607,9 @@ export function InventoryView({ channelId }: { channelId?: string }) {
       return {
         channelConnectionId: ch.connectionId,
         channelType: ch.channelType,
-        stock: syncItem.availableToAllocate,
+        stock: typeof ch.previousStock === 'number' && !syncItem.isDataChanged
+          ? ch.previousStock
+          : syncItem.availableToAllocate,
         costPrice: typeof syncItem.costPrice === 'number' ? syncItem.costPrice : (ch.previousCostPrice ?? 0),
         profit: typeof syncItem.profit === 'number' ? syncItem.profit : ch.previousProfit,
         basePrice: typeof syncItem.retailPrice === 'number' ? syncItem.retailPrice : (ch.previousBasePrice ?? 0),
@@ -1476,15 +1484,9 @@ export function InventoryView({ channelId }: { channelId?: string }) {
                                   }}
                                   className="w-full px-2.5 py-1.5 rounded-lg bg-slate-950 border border-slate-700 text-white font-mono text-xs focus:border-brand-500 focus:outline-none"
                                 />
-                                {Number(conf.stock) > (adjustItem.availableToAllocate ?? 0) ? (
-                                  <p className="text-[10px] text-amber-400 mt-1 flex items-center gap-1 font-mono">
-                                    <span>&uarr;</span> Greater than platform stock ({adjustItem.availableToAllocate}) &mdash; will increase platform master stock.
-                                  </p>
-                                ) : (
-                                  <p className="text-[10px] text-slate-400 mt-1 flex items-center gap-1 font-mono">
-                                    <span>&bull;</span> Channel stock &le; platform stock ({adjustItem.availableToAllocate}) &mdash; platform master stock preserved.
-                                  </p>
-                                )}
+                                <p className="text-[10px] text-slate-400 mt-1 flex items-center gap-1 font-mono">
+                                  <span>&bull;</span> Platform original stock ({adjustItem.availableToAllocate}) &amp; price stay untouched &mdash; only stock &amp; final price sync to {ch.name}.
+                                </p>
                               </div>
 
                               {/* Cost, Profit, Base Price & Shipping Inputs */}
@@ -1785,7 +1787,7 @@ export function InventoryView({ channelId }: { channelId?: string }) {
                     <div className="text-xs text-slate-400">
                       {selectedCount > 0 ? (
                         <span>
-                          Ready to push inventory &amp; price updates to <strong className="text-white">{selectedCount}</strong> channel storefront{selectedCount > 1 ? 's' : ''}. Master Catalog prices remain safe and untouched.
+                          Ready to push <strong className="text-white">stock &amp; final price only</strong> to <strong className="text-white">{selectedCount}</strong> store{selectedCount > 1 ? 's' : ''}. Platform original stock &amp; prices stay untouched.
                         </span>
                       ) : (
                         <span className="text-amber-400">Select at least one sales channel to push.</span>

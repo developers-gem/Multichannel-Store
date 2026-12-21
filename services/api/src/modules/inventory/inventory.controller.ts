@@ -177,9 +177,9 @@ export class InventoryController {
             ? 15
             : (conn.channelType === ChannelType.SHOPIFY ? 5 : 10);
 
-          const previousStock = typeof chProd?.inventoryQuantity === 'number'
-            ? chProd.inventoryQuantity
-            : (typeof snapshot?.stock === 'number' ? snapshot.stock : availableToAllocate);
+          const previousStock = typeof snapshot?.stock === 'number'
+            ? snapshot.stock
+            : (typeof chProd?.inventoryQuantity === 'number' ? chProd.inventoryQuantity : availableToAllocate);
           const previousCostPrice = typeof snapshot?.costPrice === 'number' ? snapshot.costPrice : costPrice;
           const previousProfit = typeof snapshot?.profit === 'number' ? snapshot.profit : profit;
           const previousBasePrice = typeof snapshot?.basePrice === 'number' ? snapshot.basePrice : retailPrice;
@@ -209,8 +209,12 @@ export class InventoryController {
             storeVatRate,
             isMapped: !!m,
             syncStatus: m ? (chProd?.syncStatus || SyncStatus.SYNCED) : 'NOT_MAPPED',
-            channelPrice: chProd?.price ?? retailPrice,
-            channelStock: chProd?.inventoryQuantity ?? availableToAllocate,
+            channelPrice: typeof snapshot?.finalStorePrice === 'number'
+              ? snapshot.finalStorePrice
+              : (chProd?.price ?? retailPrice),
+            channelStock: typeof snapshot?.stock === 'number'
+              ? snapshot.stock
+              : (chProd?.inventoryQuantity ?? availableToAllocate),
             externalProductId: chProd?.externalProductId ?? null,
             externalVariantId: chProd?.externalVariantId ?? null,
             lastSyncedAt: snapshot?.syncedAt || chProd?.lastSyncedAt || m?.updatedAt || null,
@@ -287,7 +291,11 @@ export class InventoryController {
         status,
         reason = 'Inventory & details update',
         channelConnectionId,
+        storeOnly,
+        updateMasterCatalog,
       } = req.body;
+
+      const preserveMasterCatalog = storeOnly === true || updateMasterCatalog === false;
 
       const item = await InventoryItem.findOne({
         organizationId: req.tenantId,
@@ -308,103 +316,106 @@ export class InventoryController {
 
       const previousStock = item.trackedStock;
       const newStock = trackedStock !== undefined ? Number(trackedStock) : previousStock;
+      const targetChannelStock = Math.max(0, newStock);
       const quantityChanged = newStock - previousStock;
 
-      // Update inventory item
-      item.trackedStock = newStock;
-      if (safetyStock !== undefined) {
-        item.safetyStock = Number(safetyStock);
-      }
-      if (shippingCharge !== undefined) {
-        item.shippingCharge = Number(shippingCharge);
-      }
-      item.availableToAllocate = Math.max(0, item.trackedStock - item.reservedStock - item.safetyStock);
-      item.isDataChanged = true; // Mark data changed so "Data Changed - Sync Again" button is shown!
-      item.version += 1;
-      await item.save();
-
-      // Update variant if price, profit, shipping, or VAT changed
-      if (variant) {
-        const previousCost = Number(variant.costPrice || 0);
-        if (costPrice !== undefined) {
-          variant.costPrice = Number(costPrice);
-        }
-        if (retailPrice !== undefined) {
-          variant.retailPrice = Number(retailPrice);
-        }
-        if (profit !== undefined) {
-          variant.profit = roundCurrency(Math.max(0, Number(profit)));
-        } else if (retailPrice !== undefined || costPrice !== undefined) {
-          variant.profit = roundCurrency(Math.max(0, (variant.retailPrice || 0) - (variant.costPrice || 0)));
+      if (!preserveMasterCatalog) {
+        // Update inventory item
+        item.trackedStock = newStock;
+        if (safetyStock !== undefined) {
+          item.safetyStock = Number(safetyStock);
         }
         if (shippingCharge !== undefined) {
-          variant.shippingCharge = Number(shippingCharge);
+          item.shippingCharge = Number(shippingCharge);
         }
-        if (vatEnabled !== undefined) {
-          variant.vatEnabled = Boolean(vatEnabled);
-          if (!variant.vatEnabled && vatRate === undefined) {
-            variant.vatRate = 0;
-          }
-        }
-        if (vatRate !== undefined) {
-          variant.vatRate = variant.vatEnabled ? roundCurrency(Math.min(100, Math.max(0, Number(vatRate)))) : 0;
-        }
-        variant.isDataChanged = true;
-        await variant.save();
+        item.availableToAllocate = Math.max(0, item.trackedStock - item.reservedStock - item.safetyStock);
+        item.isDataChanged = true; // Mark data changed so "Data Changed - Sync Again" button is shown!
+        item.version += 1;
+        await item.save();
 
-        if (costPrice !== undefined && Math.abs(Number(costPrice) - previousCost) > 0.001) {
-          await ProductCostHistory.create({
-            organizationId: req.tenantId,
-            canonicalVariantId: variant._id,
-            costPrice: Number(costPrice),
-            effectiveFrom: new Date(),
-            reason: reason || 'Updated via inventory adjustment',
-          });
-        }
-
-        // Also update canonical product default prices, VAT, and status if changed
-        if (variant.canonicalProductId) {
-          const updateProduct: any = {};
-          if (retailPrice !== undefined) updateProduct.defaultRetailPrice = Number(retailPrice);
-          if (costPrice !== undefined) updateProduct.defaultCostPrice = Number(costPrice);
-          if (profit !== undefined || retailPrice !== undefined || costPrice !== undefined) {
-            updateProduct.defaultProfit = variant.profit;
+        // Update variant if price, profit, shipping, or VAT changed
+        if (variant) {
+          const previousCost = Number(variant.costPrice || 0);
+          if (costPrice !== undefined) {
+            variant.costPrice = Number(costPrice);
           }
-          if (shippingCharge !== undefined) updateProduct.shippingCharge = Number(shippingCharge);
+          if (retailPrice !== undefined) {
+            variant.retailPrice = Number(retailPrice);
+          }
+          if (profit !== undefined) {
+            variant.profit = roundCurrency(Math.max(0, Number(profit)));
+          } else if (retailPrice !== undefined || costPrice !== undefined) {
+            variant.profit = roundCurrency(Math.max(0, (variant.retailPrice || 0) - (variant.costPrice || 0)));
+          }
+          if (shippingCharge !== undefined) {
+            variant.shippingCharge = Number(shippingCharge);
+          }
           if (vatEnabled !== undefined) {
-            updateProduct.vatEnabled = variant.vatEnabled;
+            variant.vatEnabled = Boolean(vatEnabled);
             if (!variant.vatEnabled && vatRate === undefined) {
-              updateProduct.vatRate = 0;
+              variant.vatRate = 0;
             }
           }
           if (vatRate !== undefined) {
-            updateProduct.vatRate = variant.vatRate;
+            variant.vatRate = variant.vatEnabled ? roundCurrency(Math.min(100, Math.max(0, Number(vatRate)))) : 0;
           }
-          if (status) updateProduct.status = status;
+          variant.isDataChanged = true;
+          await variant.save();
 
-          if (Object.keys(updateProduct).length > 0) {
-            await CanonicalProduct.findByIdAndUpdate(variant.canonicalProductId, {
-              $set: updateProduct,
+          if (costPrice !== undefined && Math.abs(Number(costPrice) - previousCost) > 0.001) {
+            await ProductCostHistory.create({
+              organizationId: req.tenantId,
+              canonicalVariantId: variant._id,
+              costPrice: Number(costPrice),
+              effectiveFrom: new Date(),
+              reason: reason || 'Updated via inventory adjustment',
             });
           }
+
+          // Also update canonical product default prices, VAT, and status if changed
+          if (variant.canonicalProductId) {
+            const updateProduct: any = {};
+            if (retailPrice !== undefined) updateProduct.defaultRetailPrice = Number(retailPrice);
+            if (costPrice !== undefined) updateProduct.defaultCostPrice = Number(costPrice);
+            if (profit !== undefined || retailPrice !== undefined || costPrice !== undefined) {
+              updateProduct.defaultProfit = variant.profit;
+            }
+            if (shippingCharge !== undefined) updateProduct.shippingCharge = Number(shippingCharge);
+            if (vatEnabled !== undefined) {
+              updateProduct.vatEnabled = variant.vatEnabled;
+              if (!variant.vatEnabled && vatRate === undefined) {
+                updateProduct.vatRate = 0;
+              }
+            }
+            if (vatRate !== undefined) {
+              updateProduct.vatRate = variant.vatRate;
+            }
+            if (status) updateProduct.status = status;
+
+            if (Object.keys(updateProduct).length > 0) {
+              await CanonicalProduct.findByIdAndUpdate(variant.canonicalProductId, {
+                $set: updateProduct,
+              });
+            }
+          }
         }
+
+        // Create immutable movement entry
+        await InventoryMovement.create({
+          organizationId: req.tenantId,
+          canonicalVariantId: item.canonicalVariantId,
+          changeType: InventoryChangeType.MANUAL_ADJUSTMENT,
+          quantityChanged,
+          previousTrackedStock: previousStock,
+          newTrackedStock: newStock,
+          reason: reason || 'Manual stock and details adjustment',
+          performedBy: req.user?.userId,
+        });
+
+        logger.info(
+          `Inventory & details updated for SKU ${item.sku}: stock ${previousStock} -> ${newStock}, retailPrice: ${retailPrice}, reason: ${reason}`
+        );
       }
-
-      // Create immutable movement entry
-      await InventoryMovement.create({
-        organizationId: req.tenantId,
-        canonicalVariantId: item.canonicalVariantId,
-        changeType: InventoryChangeType.MANUAL_ADJUSTMENT,
-        quantityChanged,
-        previousTrackedStock: previousStock,
-        newTrackedStock: newStock,
-        reason: reason || 'Manual stock and details adjustment',
-        performedBy: req.user?.userId,
-      });
-
-      logger.info(
-        `Inventory & details updated for SKU ${item.sku}: stock ${previousStock} -> ${newStock}, retailPrice: ${retailPrice}, reason: ${reason}`
-      );
 
       // Automatically propagate stock and price adjustments to mapped channels (eBay, Shopify)
       try {
@@ -453,6 +464,11 @@ export class InventoryController {
                 ? (m as any).lastPricingSnapshot.markupPercent
                 : defaultFee));
 
+          const resolvedCost = costPrice !== undefined ? Number(costPrice) : (variant?.costPrice ?? 0);
+          const resolvedProfit = profit !== undefined
+            ? Number(profit)
+            : (variant?.profit ?? Math.max(0, baseRetail - resolvedCost));
+          const resolvedStockForStore = preserveMasterCatalog ? targetChannelStock : item.availableToAllocate;
           let finalPrice: number;
           let adjustPricingSnapshot: any = null;
           if (isFixedModifier) {
@@ -461,21 +477,21 @@ export class InventoryController {
               ? roundCurrency(preVatFixed * (1 + effectiveVatRate / 100))
               : roundCurrency(preVatFixed);
             adjustPricingSnapshot = {
-              costPrice: variant?.costPrice ?? 0,
-              profit: variant?.profit ?? Math.max(0, baseRetail - (variant?.costPrice ?? 0)),
+              costPrice: resolvedCost,
+              profit: resolvedProfit,
               basePrice: baseRetail,
               shippingCharge: effectiveShip,
               markupPercent: 0,
               vatEnabled: effectiveVatEnabled,
               vatRate: effectiveVatRate,
               finalStorePrice: finalPrice,
-              stock: item.availableToAllocate,
+              stock: resolvedStockForStore,
               syncedAt: new Date(),
             };
           } else {
             const computed = calculateChannelPricing({
-              costPrice: variant?.costPrice,
-              profit: variant?.profit,
+              costPrice: resolvedCost,
+              profit: resolvedProfit,
               retailPrice: baseRetail,
               shippingCharge: effectiveShip,
               platformFeePercent: adjustFeePct,
@@ -492,7 +508,7 @@ export class InventoryController {
               vatEnabled: computed.vatEnabled,
               vatRate: computed.vatRate,
               finalStorePrice: conn.channelType === ChannelType.EBAY ? Math.max(0.99, finalPrice) : finalPrice,
-              stock: item.availableToAllocate,
+              stock: resolvedStockForStore,
               syncedAt: new Date(),
             };
           }
@@ -505,7 +521,7 @@ export class InventoryController {
               const updateResult = await EbayService.updatePriceAndInventory(host, token, {
                 sku: chProd.sku,
                 listingId: existingListingId,
-                quantity: m.syncInventory !== false ? item.availableToAllocate : chProd.inventoryQuantity,
+                quantity: m.syncInventory !== false ? resolvedStockForStore : chProd.inventoryQuantity,
                 price: m.syncPrice !== false ? Math.max(0.99, finalPrice) : chProd.price,
                 marketplaceId,
                 currency,
@@ -515,7 +531,7 @@ export class InventoryController {
                 propagatedSuccessCount++;
                 await ChannelProduct.findByIdAndUpdate(chProd._id, {
                   $set: {
-                    ...(m.syncInventory !== false ? { inventoryQuantity: item.availableToAllocate } : {}),
+                    ...(m.syncInventory !== false ? { inventoryQuantity: resolvedStockForStore } : {}),
                     ...(m.syncPrice !== false ? { price: Math.max(0.99, finalPrice) } : {}),
                     syncStatus: SyncStatus.SYNCED,
                     lastSyncedAt: new Date(),
@@ -527,12 +543,12 @@ export class InventoryController {
                     lastPricingSnapshot: {
                       ...adjustPricingSnapshot,
                       markupPercent: adjustFeePct,
-                      stock: m.syncInventory !== false ? item.availableToAllocate : chProd.inventoryQuantity,
+                      stock: m.syncInventory !== false ? resolvedStockForStore : chProd.inventoryQuantity,
                       finalStorePrice: m.syncPrice !== false ? Math.max(0.99, finalPrice) : chProd.price,
                     },
                   },
                 });
-                logger.info(`Auto-propagated inventory & price to eBay for SKU ${chProd.sku} (stock: ${item.availableToAllocate}, price: ${finalPrice})`);
+                logger.info(`Auto-propagated inventory & price to eBay for SKU ${chProd.sku} (stock: ${resolvedStockForStore}, price: ${finalPrice})`);
               } else {
                 propagatedFailCount++;
                 await ChannelProduct.findByIdAndUpdate(chProd._id, { $set: { syncStatus: SyncStatus.OUT_OF_SYNC } });
@@ -554,7 +570,7 @@ export class InventoryController {
               let priceOk = m.syncPrice === false;
               if (m.syncInventory !== false) {
                 invOk = invItemId
-                  ? await ShopifyService.setInventoryLevel(domain, token, String(invItemId), item.availableToAllocate)
+                  ? await ShopifyService.setInventoryLevel(domain, token, String(invItemId), resolvedStockForStore)
                   : false;
               }
               if (m.syncPrice !== false && chProd.externalVariantId) {
@@ -564,7 +580,7 @@ export class InventoryController {
                 propagatedSuccessCount++;
                 await ChannelProduct.findByIdAndUpdate(chProd._id, {
                   $set: {
-                    ...(m.syncInventory !== false ? { inventoryQuantity: item.availableToAllocate } : {}),
+                    ...(m.syncInventory !== false ? { inventoryQuantity: resolvedStockForStore } : {}),
                     ...(m.syncPrice !== false ? { price: finalPrice } : {}),
                     syncStatus: SyncStatus.SYNCED,
                     lastSyncedAt: new Date(),
@@ -575,7 +591,7 @@ export class InventoryController {
                     lastPricingSnapshot: {
                       ...adjustPricingSnapshot,
                       markupPercent: adjustFeePct,
-                      stock: m.syncInventory !== false ? item.availableToAllocate : chProd.inventoryQuantity,
+                      stock: m.syncInventory !== false ? resolvedStockForStore : chProd.inventoryQuantity,
                       finalStorePrice: m.syncPrice !== false ? finalPrice : chProd.price,
                     },
                   },
@@ -595,7 +611,7 @@ export class InventoryController {
             propagatedSuccessCount++;
             await ChannelProduct.findByIdAndUpdate(chProd._id, {
               $set: {
-                ...(m.syncInventory !== false ? { inventoryQuantity: item.availableToAllocate } : {}),
+                ...(m.syncInventory !== false ? { inventoryQuantity: resolvedStockForStore } : {}),
                 ...(m.syncPrice !== false ? { price: finalPrice } : {}),
                 syncStatus: SyncStatus.SYNCED,
                 lastSyncedAt: new Date(),
@@ -606,7 +622,7 @@ export class InventoryController {
                 lastPricingSnapshot: {
                   ...adjustPricingSnapshot,
                   markupPercent: adjustFeePct,
-                  stock: m.syncInventory !== false ? item.availableToAllocate : chProd.inventoryQuantity,
+                  stock: m.syncInventory !== false ? resolvedStockForStore : chProd.inventoryQuantity,
                   finalStorePrice: m.syncPrice !== false ? finalPrice : chProd.price,
                 },
               },
@@ -697,97 +713,17 @@ export class InventoryController {
         }).select('priceModifier lastPricingSnapshot').lean();
         const priorSnapshot = existingMappingForFee?.lastPricingSnapshot;
 
-        // 1. Stock update logic with asymmetric threshold rule:
-        // Case 1: If requested stock > current platform stock, expand platform master inventory & record InventoryMovement.
-        // Case 2: If requested stock <= current platform stock, push to store only; DO NOT reduce or update platform master stock.
-        const currentPlatformStock = item.trackedStock ?? 0;
+        // 1. Preserve Platform Master stock & pricing:
+        // Inventory sync pushes ONLY stock and final calculated price to the targeted store(s),
+        // keeping our platform's original InventoryItem, ProductVariant, and CanonicalProduct untouched.
         const requestedChannelStock = stock !== undefined && !isNaN(Number(stock))
           ? Math.max(0, Number(stock))
           : item.availableToAllocate;
-
-        let platformStockUpdated = false;
-        if (requestedChannelStock > currentPlatformStock) {
-          const stockDelta = requestedChannelStock - currentPlatformStock;
-          item.trackedStock = requestedChannelStock;
-          item.availableToAllocate = Math.max(0, requestedChannelStock - (item.reservedStock || 0) - (item.safetyStock || 0));
-          await item.save();
-
-          await InventoryMovement.create({
-            organizationId: req.tenantId,
-            canonicalVariantId: variant._id,
-            changeType: InventoryChangeType.MANUAL_ADJUSTMENT,
-            quantityChanged: stockDelta,
-            previousTrackedStock: currentPlatformStock,
-            newTrackedStock: requestedChannelStock,
-            reason: `Platform master stock expanded via ${conn.name} channel adjustment (${currentPlatformStock} -> ${requestedChannelStock})`,
-            performedBy: req.user?.userId,
-          });
-          platformStockUpdated = true;
-        }
-
-        // 2. Check if Master Catalog cost/profit/base/shipping/VAT should also be updated (skipped when store-only override sets updateMasterCatalog: false)
-        const shouldUpdateMaster = updateMasterCatalog !== false && req.body.updateMasterCatalog !== false;
+        const platformStockUpdated = false;
+        const shouldUpdateMaster = false;
+        void updateMasterCatalog;
         if (shouldUpdateMaster) {
-          const prevVarCost = Number(variant.costPrice || 0);
-          if (costPrice !== undefined && Number(costPrice) >= 0) {
-            variant.costPrice = Number(costPrice);
-          }
-          if (basePrice !== undefined && Number(basePrice) > 0) {
-            variant.retailPrice = Number(basePrice);
-          }
-          if (profit !== undefined && Number(profit) >= 0) {
-            variant.profit = roundCurrency(Number(profit));
-          } else if (basePrice !== undefined || costPrice !== undefined) {
-            variant.profit = roundCurrency(Math.max(0, (variant.retailPrice || 0) - (variant.costPrice || 0)));
-          }
-          if (shippingCharge !== undefined && Number(shippingCharge) >= 0) {
-            variant.shippingCharge = Number(shippingCharge);
-          }
-          if (vatEnabled !== undefined) {
-            variant.vatEnabled = Boolean(vatEnabled);
-            if (!variant.vatEnabled && vatRate === undefined) {
-              variant.vatRate = 0;
-            }
-          }
-          if (vatRate !== undefined && Number(vatRate) >= 0) {
-            variant.vatRate = variant.vatEnabled ? roundCurrency(Math.min(100, Number(vatRate))) : 0;
-          }
-          await variant.save();
-
-          if (costPrice !== undefined && Math.abs(Number(costPrice) - prevVarCost) > 0.001) {
-            await ProductCostHistory.create({
-              organizationId: req.tenantId,
-              canonicalVariantId: variant._id,
-              costPrice: Number(costPrice),
-              effectiveFrom: new Date(),
-              reason: `Updated via channel sync (${conn.name})`,
-            });
-          }
-
-          if (canonicalProduct) {
-            if (costPrice !== undefined && Number(costPrice) >= 0) {
-              canonicalProduct.defaultCostPrice = Number(costPrice);
-            }
-            if (basePrice !== undefined && Number(basePrice) > 0) {
-              canonicalProduct.defaultRetailPrice = Number(basePrice);
-            }
-            if (profit !== undefined || basePrice !== undefined || costPrice !== undefined) {
-              canonicalProduct.defaultProfit = variant.profit;
-            }
-            if (shippingCharge !== undefined && Number(shippingCharge) >= 0) {
-              canonicalProduct.shippingCharge = Number(shippingCharge);
-            }
-            if (vatEnabled !== undefined) {
-              canonicalProduct.vatEnabled = variant.vatEnabled;
-              if (!variant.vatEnabled && vatRate === undefined) {
-                canonicalProduct.vatRate = 0;
-              }
-            }
-            if (vatRate !== undefined && Number(vatRate) >= 0) {
-              canonicalProduct.vatRate = variant.vatRate;
-            }
-            await canonicalProduct.save();
-          }
+          // Master Catalog updates are strictly disabled during Inventory channel sync.
         }
 
         // 3. Compute final store price to push (per-channel request -> store's prior snapshot -> variant/product defaults)
@@ -913,6 +849,8 @@ export class InventoryController {
               await chProd.save();
 
               mapping.status = MappingStatus.MAPPED;
+              mapping.syncPrice = true;
+              mapping.syncInventory = true;
               mapping.priceModifier = { type: 'PERCENTAGE', value: currentFee };
               mapping.lastPricingSnapshot = channelSnapshot;
               mapping.updatedAt = new Date();
@@ -928,77 +866,12 @@ export class InventoryController {
                 platformStockUpdated,
               });
             } else {
-              // Publish new product to Shopify if not mapped yet
-              if (canonicalProduct) {
-                const shopifyProduct = await ShopifyService.publishProduct(domain, token, {
-                  title: canonicalProduct.title,
-                  description: canonicalProduct.description || '',
-                  brand: canonicalProduct.brand || 'Generic',
-                  category: canonicalProduct.category || 'General',
-                  tags: canonicalProduct.tags || [],
-                  images: (canonicalProduct.images || []).map((img: any) =>
-                    typeof img === 'string' ? img : img.url
-                  ),
-                  variants: [
-                    {
-                      title: variant.title,
-                      sku: variant.sku,
-                      barcode: variant.barcode,
-                      retailPrice: targetPrice,
-                      stockQuantity: targetStock,
-                    },
-                  ],
-                });
-
-                const shVariant = shopifyProduct.variants?.[0];
-                const channelProd = await ChannelProduct.create({
-                  organizationId: req.tenantId,
-                  channelConnectionId: conn._id,
-                  channelType: ChannelType.SHOPIFY,
-                  externalProductId: String(shopifyProduct.id),
-                  externalVariantId: shVariant ? String(shVariant.id) : '',
-                  title: `${shopifyProduct.title} - ${variant.title}`,
-                  sku: variant.sku,
-                  price: targetPrice,
-                  inventoryQuantity: targetStock,
-                  status: ChannelProductStatus.ACTIVE,
-                  syncStatus: SyncStatus.SYNCED,
-                  lastSyncedAt: new Date(),
-                  rawPayload: {
-                    product: shopifyProduct,
-                    variant: shVariant,
-                    shippingCharge: pricing.shippingCharge,
-                    markupPercent: currentFee,
-                    vatEnabled: currentVatEnabled,
-                    vatRate: currentVatRate,
-                  },
-                });
-
-                await ProductMapping.create({
-                  organizationId: req.tenantId,
-                  canonicalProductId: canonicalProduct._id,
-                  canonicalVariantId: variant._id,
-                  channelConnectionId: conn._id,
-                  channelProductId: channelProd._id,
-                  channelType: ChannelType.SHOPIFY,
-                  priceModifier: { type: 'PERCENTAGE', value: currentFee },
-                  lastPricingSnapshot: channelSnapshot,
-                  mappingConfidence: MappingConfidence.EXACT_SKU,
-                  syncPrice: true,
-                  syncInventory: true,
-                  status: MappingStatus.MAPPED,
-                });
-
-                results.push({
-                  channel: conn.name,
-                  channelType: conn.channelType,
-                  status: 'PUBLISHED_AND_SYNCED',
-                  price: targetPrice,
-                  stock: targetStock,
-                  platformStock: item.trackedStock,
-                  platformStockUpdated,
-                });
-              }
+              results.push({
+                channel: conn.name,
+                channelType: conn.channelType,
+                status: 'FAILED',
+                error: `Product is not mapped to ${conn.name}. Publish or map the product from Products first; Inventory only syncs stock and price.`,
+              });
             }
           } catch (err: any) {
             logger.error(`Shopify sync failed: ${err.message}`);
@@ -1010,12 +883,11 @@ export class InventoryController {
             });
           }
         }
-        // EBAY SYNC (Dedicated price & inventory update + live Trading/REST fallback)
+        // EBAY SYNC (Strict stock & final price only — never push title, description, or images from Inventory)
         else if (conn.channelType === ChannelType.EBAY) {
           try {
             const { host, token } = await EbayService.getValidCredentials(conn);
             const { marketplaceId, currency, siteId } = EbayService.resolveMarketplace(conn);
-            const images = (canonicalProduct?.images || []).map((img: any) => typeof img === 'string' ? img : img.url).filter(Boolean);
 
             let mapping = await ProductMapping.findOne({
               organizationId: req.tenantId,
@@ -1025,15 +897,22 @@ export class InventoryController {
             }).populate('channelProductId');
 
             const existingMappedEbayProd: any = mapping?.channelProductId;
-            let channelProd: any = existingMappedEbayProd && existingMappedEbayProd.status !== ChannelProductStatus.ENDED
+            const channelProd: any = existingMappedEbayProd && existingMappedEbayProd.status !== ChannelProductStatus.ENDED
               ? existingMappedEbayProd
               : null;
-            const existingListingId = channelProd?.externalListingId ||
-              (channelProd?.externalProductId && /^\d+$/.test(channelProd.externalProductId) ? channelProd.externalProductId : undefined) ||
-              channelProd?.rawPayload?.listingId;
-            const targetSku = channelProd?.sku || variant.sku;
 
-            // 1. Try dedicated fast price & inventory update first
+            if (!mapping || !channelProd) {
+              throw new Error(
+                `Product is not mapped to ${conn.name}. Publish or map the product from Products first; Inventory only syncs stock and price.`
+              );
+            }
+
+            const existingListingId = channelProd.externalListingId ||
+              (channelProd.externalProductId && /^\d+$/.test(channelProd.externalProductId) ? channelProd.externalProductId : undefined) ||
+              channelProd.rawPayload?.listingId;
+            const targetSku = channelProd.sku || variant.sku;
+
+            // Push ONLY stock and final calculated price to eBay
             const updateResult = await EbayService.updatePriceAndInventory(host, token, {
               sku: targetSku,
               listingId: existingListingId,
@@ -1044,96 +923,39 @@ export class InventoryController {
               siteId,
             });
 
-            let listingId = updateResult.listingId || existingListingId;
-
-            // 2. If dedicated update was unable to revise, either publish if unlisted or throw failure
             if (!updateResult.success) {
-              if (!existingListingId) {
-                const setResult = await EbayService.setInventoryItem(host, token, targetSku, {
-                  title: canonicalProduct?.title || variant.title,
-                  description: canonicalProduct?.description || variant.title,
-                  quantity: targetStock,
-                  price: targetPrice,
-                  images,
-                  brand: canonicalProduct?.brand || 'Generic',
-                  marketplaceId,
-                  listingId: existingListingId,
-                });
-
-                if (setResult.success) {
-                  listingId = setResult.listingId || targetSku;
-                } else {
-                  throw new Error(setResult.error || updateResult.error || `Failed to push SKU ${targetSku} to eBay`);
-                }
-              } else {
-                throw new Error(updateResult.error || `Failed to update existing eBay listing ${existingListingId} for SKU ${targetSku}`);
-              }
+              throw new Error(
+                updateResult.error || `Failed to update stock and price on eBay listing ${existingListingId || targetSku} for SKU ${targetSku}`
+              );
             }
 
-            listingId = listingId || existingListingId || targetSku;
+            const listingId = updateResult.listingId || existingListingId || targetSku;
 
-            if (!channelProd) {
-              channelProd = await ChannelProduct.create({
-                organizationId: req.tenantId,
-                channelConnectionId: conn._id,
-                channelType: ChannelType.EBAY,
-                externalProductId: listingId,
-                externalListingId: listingId,
-                externalVariantId: targetSku,
-                title: canonicalProduct?.title || variant.title,
-                sku: targetSku,
-                price: targetPrice,
-                inventoryQuantity: targetStock,
-                status: ChannelProductStatus.ACTIVE,
-                syncStatus: SyncStatus.SYNCED,
-                lastSyncedAt: new Date(),
-                rawPayload: {
-                  listingId,
-                  markupPercent: currentFee,
-                  shippingCharge: pricing.shippingCharge,
-                  vatEnabled: currentVatEnabled,
-                  vatRate: currentVatRate,
-                },
-              });
-
-              await ProductMapping.create({
-                organizationId: req.tenantId,
-                canonicalProductId: variant.canonicalProductId,
-                canonicalVariantId: variant._id,
-                channelConnectionId: conn._id,
-                channelProductId: channelProd._id,
-                channelType: ChannelType.EBAY,
-                priceModifier: { type: 'PERCENTAGE', value: currentFee },
-                lastPricingSnapshot: channelSnapshot,
-                syncPrice: true,
-                syncInventory: true,
-                status: MappingStatus.MAPPED,
-              });
-            } else {
-              channelProd.externalProductId = listingId;
-              if (listingId && /^\d+$/.test(listingId)) {
-                channelProd.externalListingId = listingId;
-              }
-              channelProd.price = targetPrice;
-              channelProd.inventoryQuantity = targetStock;
-              channelProd.syncStatus = SyncStatus.SYNCED;
-              channelProd.lastSyncedAt = new Date();
-              channelProd.rawPayload = {
-                ...channelProd.rawPayload,
-                listingId,
-                markupPercent: currentFee,
-                shippingCharge: pricing.shippingCharge,
-                vatEnabled: currentVatEnabled,
-                vatRate: currentVatRate,
-              };
-              await channelProd.save();
-
-              mapping!.status = MappingStatus.MAPPED;
-              mapping!.priceModifier = { type: 'PERCENTAGE', value: currentFee };
-              mapping!.lastPricingSnapshot = channelSnapshot;
-              mapping!.updatedAt = new Date();
-              await mapping!.save();
+            channelProd.externalProductId = listingId;
+            if (listingId && /^\d+$/.test(listingId)) {
+              channelProd.externalListingId = listingId;
             }
+            channelProd.price = targetPrice;
+            channelProd.inventoryQuantity = targetStock;
+            channelProd.syncStatus = SyncStatus.SYNCED;
+            channelProd.lastSyncedAt = new Date();
+            channelProd.rawPayload = {
+              ...(channelProd.rawPayload || {}),
+              listingId,
+              markupPercent: currentFee,
+              shippingCharge: pricing.shippingCharge,
+              vatEnabled: currentVatEnabled,
+              vatRate: currentVatRate,
+            };
+            await channelProd.save();
+
+            mapping.status = MappingStatus.MAPPED;
+            mapping.syncPrice = true;
+            mapping.syncInventory = true;
+            mapping.priceModifier = { type: 'PERCENTAGE', value: currentFee };
+            mapping.lastPricingSnapshot = channelSnapshot;
+            mapping.updatedAt = new Date();
+            await mapping.save();
 
             conn.lastSyncAt = new Date();
             await conn.save();
@@ -1147,7 +969,7 @@ export class InventoryController {
               listingId,
               platformStock: item.trackedStock,
               platformStockUpdated,
-              note: 'Successfully pushed and synchronized to eBay',
+              note: 'Successfully pushed stock and final price to eBay',
             });
           } catch (ebayErr: any) {
             logger.error(`Failed to sync variant ${variant.sku} to eBay: ${ebayErr.message}`);
@@ -1159,7 +981,7 @@ export class InventoryController {
             });
           }
         }
-        // OTHER CHANNELS (Amazon, Custom, etc.)
+        // OTHER CHANNELS (Custom Store — stock & final price only when mapped)
         else {
           try {
             let mapping = await ProductMapping.findOne({
@@ -1185,6 +1007,8 @@ export class InventoryController {
               };
               await chProd.save();
 
+              mapping.syncPrice = true;
+              mapping.syncInventory = true;
               mapping.priceModifier = { type: 'PERCENTAGE', value: currentFee };
               mapping.lastPricingSnapshot = channelSnapshot;
               mapping.updatedAt = new Date();
@@ -1199,76 +1023,12 @@ export class InventoryController {
                 platformStock: item.trackedStock,
                 platformStockUpdated,
               });
-            } else if (canonicalProduct) {
-              const createdCustomProd = await ChannelProduct.findOneAndUpdate(
-                {
-                  organizationId: req.tenantId,
-                  channelConnectionId: conn._id,
-                  $or: [{ sku: variant.sku }, { externalVariantId: variant.sku }],
-                },
-                {
-                  channelType: conn.channelType,
-                  externalProductId: String(canonicalProduct._id),
-                  externalVariantId: variant.sku,
-                  title: `${canonicalProduct.title} - ${variant.title}`,
-                  sku: variant.sku,
-                  price: targetPrice,
-                  inventoryQuantity: targetStock,
-                  status: ChannelProductStatus.ACTIVE,
-                  syncStatus: SyncStatus.SYNCED,
-                  lastSyncedAt: new Date(),
-                  rawPayload: {
-                    sku: variant.sku,
-                    shippingCharge: pricing.shippingCharge,
-                    markupPercent: currentFee,
-                    vatEnabled: currentVatEnabled,
-                    vatRate: currentVatRate,
-                  },
-                },
-                { upsert: true, new: true }
-              );
-
-              await ProductMapping.findOneAndUpdate(
-                {
-                  organizationId: req.tenantId,
-                  canonicalVariantId: variant._id,
-                  channelConnectionId: conn._id,
-                },
-                {
-                  $set: {
-                    canonicalProductId: canonicalProduct._id,
-                    canonicalVariantId: variant._id,
-                    channelConnectionId: conn._id,
-                    channelProductId: createdCustomProd._id,
-                    channelType: conn.channelType,
-                    priceModifier: { type: 'PERCENTAGE', value: currentFee },
-                    lastPricingSnapshot: channelSnapshot,
-                    mappingConfidence: MappingConfidence.EXACT_SKU,
-                    syncPrice: true,
-                    syncInventory: true,
-                    status: MappingStatus.MAPPED,
-                    updatedAt: new Date(),
-                  },
-                  $unset: { unmappedAt: 1, unmappedReason: 1 },
-                },
-                { upsert: true, new: true }
-              );
-
-              results.push({
-                channel: conn.name,
-                channelType: conn.channelType,
-                status: 'PUBLISHED_AND_SYNCED',
-                price: targetPrice,
-                stock: targetStock,
-                platformStock: item.trackedStock,
-                platformStockUpdated,
-              });
             } else {
               results.push({
                 channel: conn.name,
                 channelType: conn.channelType,
                 status: 'FAILED',
-                error: 'No active custom store mapping or canonical product found',
+                error: `Product is not mapped to ${conn.name}. Publish or map the product from Products first; Inventory only syncs stock and price.`,
               });
             }
           } catch (customErr: any) {

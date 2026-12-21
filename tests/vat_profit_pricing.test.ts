@@ -5,6 +5,7 @@ import app from '../services/api/src/index';
 import {
   CanonicalProduct,
   ProductVariant,
+  InventoryItem,
   ChannelConnection,
   ChannelProduct,
   ProductMapping,
@@ -1319,6 +1320,232 @@ describe('Product Profit & Post-Charges VAT Pricing Engine', () => {
         'API Access has been disabled'
       );
       clientSpy.mockRestore();
+    });
+
+    it('syncs ONLY stock & final price from Inventory permanently without touching platform master stock/price or pushing title/description/images', async () => {
+      vi.restoreAllMocks();
+
+      // Ensure Shopify = 20% VAT, eBay = No VAT
+      await request(app)
+        .patch(`/api/v1/channels/${shopifyConnId}`)
+        .set('Authorization', `Bearer ${authToken}`)
+        .send({ vatEnabled: true, vatRate: 20, recalculatePrices: false });
+      await request(app)
+        .patch(`/api/v1/channels/${ebayConnId}`)
+        .set('Authorization', `Bearer ${authToken}`)
+        .send({ vatEnabled: false, vatRate: 0, recalculatePrices: false });
+
+      // Create Master Product with original stock=50, cost=20, profit=5, retail=25, shipping=1
+      const prodRes = await request(app)
+        .post('/api/v1/products')
+        .set('Authorization', `Bearer ${authToken}`)
+        .send({
+          title: 'Inventory Isolation Headphones',
+          description: 'Original platform description that Inventory must never push',
+          masterSku: 'INV-ISO-900',
+          defaultCostPrice: 20,
+          defaultProfit: 5,
+          defaultRetailPrice: 25,
+          shippingCharge: 1,
+          variants: [
+            {
+              sku: 'INV-ISO-900',
+              title: 'Default',
+              costPrice: 20,
+              profit: 5,
+              retailPrice: 25,
+              shippingCharge: 1,
+              initialStock: 50,
+            },
+          ],
+        });
+      expect(prodRes.status).toBe(201);
+      const isoProdId = prodRes.body.data._id;
+      const isoVarId = prodRes.body.data.variants[0]._id;
+
+      // Publish from Products to Shopify & eBay (Custom Store A remains unmapped)
+      vi.spyOn(ShopifyService, 'getCredentials').mockReturnValue({
+        domain: 'vat-test-store.myshopify.com',
+        token: 'shpat_mock_token',
+      });
+      const shPubSpy = vi.spyOn(ShopifyService, 'publishProduct').mockResolvedValue({
+        id: 995511,
+        title: 'Inventory Isolation Headphones',
+        variants: [{ id: 995512, sku: 'INV-ISO-900', price: '32.76', inventory_quantity: 50, inventory_item_id: 995513 }],
+      } as any);
+      const shInvSpy = vi.spyOn(ShopifyService, 'setInventoryLevel').mockResolvedValue(true);
+      const shPriceSpy = vi.spyOn(ShopifyService, 'updateVariantPrice').mockResolvedValue(true);
+      vi.spyOn(ShopifyService, 'fetchAllProducts').mockResolvedValue([]);
+
+      vi.spyOn(EbayService, 'getValidCredentials').mockResolvedValue({
+        host: 'https://api.ebay.com',
+        token: 'ebay_mock_token',
+      });
+      const ebSetSpy = vi.spyOn(EbayService, 'setInventoryItem').mockResolvedValue({
+        success: true,
+        listingId: '9955118877',
+        offerId: 'offer-inv-iso-1',
+      });
+      const ebUpdateSpy = vi.spyOn(EbayService, 'updatePriceAndInventory').mockResolvedValue({
+        success: true,
+        listingId: '9955118877',
+      });
+      vi.spyOn(EbayService, 'syncAllEbayProducts').mockResolvedValue({ syncedCount: 0 } as any);
+
+      const pubRes = await request(app)
+        .post(`/api/v1/products/${isoProdId}/publish`)
+        .set('Authorization', `Bearer ${authToken}`)
+        .send({
+          channelConnectionIds: [shopifyConnId, ebayConnId],
+          channelMarkups: { [shopifyConnId]: 5, [ebayConnId]: 12 },
+        });
+      expect(pubRes.status).toBe(200);
+
+      // Clear publish spies so we strictly assert Inventory sync behavior
+      shPubSpy.mockClear();
+      ebSetSpy.mockClear();
+      shInvSpy.mockClear();
+      shPriceSpy.mockClear();
+      ebUpdateSpy.mockClear();
+
+      // 1. Sync Inventory changes:
+      // - Shopify: stock=75 (> platform 50!), cost=20, profit=10 (base=30), shipping=2, fee=5%, 20% VAT -> (30+2)*1.05*1.20 = 40.32
+      // - eBay: stock=12 (< platform 50!), cost=20, profit=8 (base=28), shipping=3, fee=12%, No VAT -> (28+3)*1.12 = 34.72
+      // - Unmapped Store B: must fail cleanly without calling publishProduct/setInventoryItem or creating a mapping
+      const syncRes = await request(app)
+        .post(`/api/v1/inventory/${isoVarId}/sync-channels`)
+        .set('Authorization', `Bearer ${authToken}`)
+        .send({
+          channels: [
+            {
+              channelConnectionId: shopifyConnId,
+              stock: 75,
+              costPrice: 20,
+              profit: 10,
+              basePrice: 30,
+              shippingCharge: 2,
+              markupPercent: 5,
+            },
+            {
+              channelConnectionId: ebayConnId,
+              stock: 12,
+              costPrice: 20,
+              profit: 8,
+              basePrice: 28,
+              shippingCharge: 3,
+              markupPercent: 12,
+            },
+            {
+              channelConnectionId: storeBId,
+              stock: 10,
+              costPrice: 20,
+              profit: 5,
+              basePrice: 25,
+              shippingCharge: 0,
+              markupPercent: 10,
+            },
+          ],
+        });
+
+      expect(syncRes.status).toBe(200);
+      const syncResults = syncRes.body.data.results;
+      const shResult = syncResults.find((r: any) => r.channelType === ChannelType.SHOPIFY);
+      const ebResult = syncResults.find((r: any) => r.channelType === ChannelType.EBAY);
+      const unmappedResult = syncResults.find((r: any) => r.channelType === ChannelType.CUSTOM_STORE);
+
+      expect(shResult).toMatchObject({ status: 'SYNCED', stock: 75, price: 40.32, platformStock: 50, platformStockUpdated: false });
+      expect(ebResult).toMatchObject({ status: 'SYNCED', stock: 12, price: 34.72, platformStock: 50, platformStockUpdated: false });
+      expect(unmappedResult.status).toBe('FAILED');
+      expect(unmappedResult.error).toContain('only syncs stock and price');
+
+      // Full-listing push methods (title/description/images) MUST NEVER be called from Inventory
+      expect(shPubSpy).not.toHaveBeenCalled();
+      expect(ebSetSpy).not.toHaveBeenCalled();
+
+      // Stock & price-only methods MUST be called with exact values
+      expect(shInvSpy).toHaveBeenCalledWith('vat-test-store.myshopify.com', 'shpat_mock_token', '995513', 75);
+      expect(shPriceSpy).toHaveBeenCalledWith('vat-test-store.myshopify.com', 'shpat_mock_token', '995512', 40.32);
+      expect(ebUpdateSpy).toHaveBeenCalledWith(
+        'https://api.ebay.com',
+        'ebay_mock_token',
+        expect.objectContaining({
+          sku: 'INV-ISO-900',
+          listingId: '9955118877',
+          quantity: 12,
+          price: 34.72,
+        })
+      );
+
+      // Unmapped Store B must remain unmapped
+      const storeBMap = await ProductMapping.findOne({
+        organizationId: orgId,
+        canonicalVariantId: isoVarId,
+        channelConnectionId: storeBId,
+      });
+      expect(storeBMap).toBeNull();
+
+      // 2. Platform original stock & price MUST stay completely untouched (50 units, cost 20, profit 5, retail 25, shipping 1)
+      const invAfter = await InventoryItem.findOne({ organizationId: orgId, canonicalVariantId: isoVarId }).lean();
+      const varAfter = await ProductVariant.findById(isoVarId).lean();
+      const prodAfter = await CanonicalProduct.findById(isoProdId).lean();
+      expect(invAfter?.trackedStock).toBe(50);
+      expect(invAfter?.availableToAllocate).toBe(50);
+      expect(varAfter?.costPrice).toBe(20);
+      expect(varAfter?.profit).toBe(5);
+      expect(varAfter?.retailPrice).toBe(25);
+      expect(prodAfter?.defaultRetailPrice).toBe(25);
+      expect(prodAfter?.defaultProfit).toBe(5);
+
+      // 3. Running SyncSchedulerService (even if Shopify/eBay polling returns stale store stock/price) MUST preserve both store overrides & platform stock
+      vi.spyOn(ShopifyService, 'fetchAllProducts').mockResolvedValue([
+        {
+          id: 995511,
+          title: 'Inventory Isolation Headphones',
+          variants: [{ id: 995512, sku: 'INV-ISO-900', price: '32.76', inventory_quantity: 50, inventory_item_id: 995513 }],
+        },
+      ]);
+      shInvSpy.mockClear();
+      shPriceSpy.mockClear();
+      ebSetSpy.mockClear();
+      ebUpdateSpy.mockClear();
+
+      await SyncSchedulerService.runSyncCycle();
+
+      // Must NOT push platform stock (50) over Shopify (75) or eBay (12), and must NEVER call setInventoryItem
+      expect(ebSetSpy).not.toHaveBeenCalled();
+      expect(shInvSpy).not.toHaveBeenCalledWith('vat-test-store.myshopify.com', 'shpat_mock_token', '995513', 50);
+      expect(ebUpdateSpy).not.toHaveBeenCalledWith(
+        'https://api.ebay.com',
+        'ebay_mock_token',
+        expect.objectContaining({ sku: 'INV-ISO-900', quantity: 50 })
+      );
+
+      // 4. Reloading Inventory (GET /api/v1/inventory) shows platform original (50 stock, 25 price) AND permanent store values (Shopify 75/40.32, eBay 12/34.72)
+      const invReloadRes = await request(app)
+        .get('/api/v1/inventory?search=INV-ISO-900')
+        .set('Authorization', `Bearer ${authToken}`);
+      expect(invReloadRes.status).toBe(200);
+      expect(invReloadRes.body.data).toHaveLength(1);
+      const reloaded = invReloadRes.body.data[0];
+      expect(reloaded.trackedStock).toBe(50);
+      expect(reloaded.availableToAllocate).toBe(50);
+      expect(reloaded.retailPrice).toBe(25);
+      expect(reloaded.profit).toBe(5);
+
+      const reloadedShopify = reloaded.channels.find((c: any) => String(c.connectionId) === shopifyConnId);
+      const reloadedEbay = reloaded.channels.find((c: any) => String(c.connectionId) === ebayConnId);
+      expect(reloadedShopify).toMatchObject({
+        previousStock: 75,
+        channelStock: 75,
+        previousFinalStorePrice: 40.32,
+        channelPrice: 40.32,
+      });
+      expect(reloadedEbay).toMatchObject({
+        previousStock: 12,
+        channelStock: 12,
+        previousFinalStorePrice: 34.72,
+        channelPrice: 34.72,
+      });
     });
   });
 });
