@@ -12,6 +12,8 @@ import {
 import { ChannelType, ChannelStatus, MappingConfidence, MappingStatus, ChannelProductStatus } from '@multichannel/shared';
 import { ShopifyService } from '../services/api/src/services/shopify.service';
 import { EbayService } from '../services/api/src/services/ebay.service';
+import { EbayIngestionService } from '../services/api/src/services/ebay-ingestion.service';
+import { SyncSchedulerService } from '../services/api/src/services/sync-scheduler.service';
 
 import { encryptSecret } from '../services/api/src/utils/crypto';
 
@@ -300,6 +302,244 @@ describe('Unmapped Products & Store Deletion Lifecycle', () => {
     expect(mapping?.status).toBe(MappingStatus.MAPPED);
 
     publishSpy.mockRestore();
+  });
+
+  it('keeps store listing untouched on unmap-channel, blocks background auto-remap, and restores only on explicit import-to-canonical', async () => {
+    shopifyDeleteSpy.mockClear();
+    ebayDeleteSpy.mockClear();
+
+    const prod = await CanonicalProduct.create({
+      organizationId: tenantId,
+      title: 'Safe Unmap Jacket',
+      masterSku: 'SAFE-UNMAP-1',
+      defaultRetailPrice: 120,
+    });
+    const variant = await ProductVariant.create({
+      organizationId: tenantId,
+      canonicalProductId: prod._id,
+      title: 'Standard',
+      sku: 'SAFE-UNMAP-1',
+      retailPrice: 120,
+      costPrice: 60,
+    });
+    const chProd = await ChannelProduct.create({
+      organizationId: tenantId,
+      channelConnectionId: connectionId,
+      channelType: ChannelType.SHOPIFY,
+      externalProductId: '777001',
+      externalVariantId: '777002',
+      title: 'Safe Unmap Jacket',
+      sku: 'SAFE-UNMAP-1',
+      price: 120,
+      inventoryQuantity: 10,
+      status: ChannelProductStatus.ACTIVE,
+    });
+    await ProductMapping.create({
+      organizationId: tenantId,
+      canonicalProductId: prod._id,
+      canonicalVariantId: variant._id,
+      channelConnectionId: connectionId,
+      channelProductId: chProd._id,
+      channelType: ChannelType.SHOPIFY,
+      mappingConfidence: MappingConfidence.EXACT_SKU,
+      status: MappingStatus.MAPPED,
+    });
+
+    // 1. Unmap from platform without deleting store listing (default deleteFromStore=false)
+    const unmapRes = await request(app)
+      .post(`/api/v1/products/${prod._id}/unmap-channel`)
+      .set('Authorization', `Bearer ${authToken}`)
+      .send({ channelConnectionId: connectionId });
+    expect(unmapRes.status).toBe(200);
+    expect(shopifyDeleteSpy).not.toHaveBeenCalled();
+
+    // Verify ENDED tombstone & UNMAPPED status exist
+    const afterUnmapCp = await ChannelProduct.findById(chProd._id).lean();
+    const afterUnmapMap = await ProductMapping.findOne({
+      organizationId: tenantId,
+      canonicalVariantId: variant._id,
+      channelConnectionId: connectionId,
+    }).lean();
+    expect(afterUnmapCp?.status).toBe(ChannelProductStatus.ENDED);
+    expect(afterUnmapMap?.status).toBe(MappingStatus.UNMAPPED);
+
+    // 2. Background SyncSchedulerService polling live Shopify listing MUST NOT re-map it
+    const liveShopifyPayload = {
+      id: 777001,
+      title: 'Safe Unmap Jacket',
+      status: 'active',
+      variants: [{ id: 777002, sku: 'SAFE-UNMAP-1', price: '120.00', inventory_quantity: 10 }],
+    };
+    const fetchSpy = vi.spyOn(ShopifyService, 'fetchAllProducts').mockResolvedValue([liveShopifyPayload]);
+    vi.spyOn(ShopifyService, 'registerWebhooks').mockResolvedValue(undefined as any);
+
+    await SyncSchedulerService.runSyncCycle();
+
+    const afterPollMap = await ProductMapping.findOne({
+      organizationId: tenantId,
+      canonicalVariantId: variant._id,
+      channelConnectionId: connectionId,
+    }).lean();
+    expect(afterPollMap?.status).toBe(MappingStatus.UNMAPPED);
+
+    // 3. Explicit user-triggered Import from Store MUST restore it
+    const importRes = await request(app)
+      .post('/api/v1/sync/import-to-canonical')
+      .set('Authorization', `Bearer ${authToken}`)
+      .send({ channelConnectionId: connectionId });
+    expect(importRes.status).toBe(200);
+
+    const restoredMap = await ProductMapping.findOne({
+      organizationId: tenantId,
+      canonicalVariantId: variant._id,
+      channelConnectionId: connectionId,
+    }).lean();
+    const restoredCp = await ChannelProduct.findById(chProd._id).lean();
+    expect(restoredMap?.status).toBe(MappingStatus.MAPPED);
+    expect(restoredCp?.status).toBe(ChannelProductStatus.ACTIVE);
+
+    fetchSpy.mockRestore();
+  });
+
+  it('keeps store listings untouched on platform delete, blocks background resurrection (Shopify & eBay), and re-imports only on explicit import-to-canonical', async () => {
+    shopifyDeleteSpy.mockClear();
+    ebayDeleteSpy.mockClear();
+
+    const ebayConn = await ChannelConnection.create({
+      organizationId: tenantId,
+      channelType: ChannelType.EBAY,
+      name: 'Safe Delete eBay Store',
+      status: ChannelStatus.ACTIVE,
+      credentials: { accessToken: encryptSecret('ebay_tok_safe'), refreshToken: encryptSecret('ebay_ref_safe') },
+      config: { marketplaceId: 'EBAY_GB' },
+    });
+
+    const prod = await CanonicalProduct.create({
+      organizationId: tenantId,
+      title: 'Safe Delete Camera',
+      masterSku: 'SAFE-DEL-2',
+      defaultRetailPrice: 250,
+    });
+    const variant = await ProductVariant.create({
+      organizationId: tenantId,
+      canonicalProductId: prod._id,
+      title: 'Default',
+      sku: 'SAFE-DEL-2',
+      retailPrice: 250,
+      costPrice: 120,
+    });
+
+    const shCp = await ChannelProduct.create({
+      organizationId: tenantId,
+      channelConnectionId: connectionId,
+      channelType: ChannelType.SHOPIFY,
+      externalProductId: '888001',
+      externalVariantId: '888002',
+      title: 'Safe Delete Camera',
+      sku: 'SAFE-DEL-2',
+      price: 250,
+      inventoryQuantity: 5,
+      status: ChannelProductStatus.ACTIVE,
+    });
+    const ebCp = await ChannelProduct.create({
+      organizationId: tenantId,
+      channelConnectionId: ebayConn._id,
+      channelType: ChannelType.EBAY,
+      externalProductId: '110999888777',
+      externalListingId: '110999888777',
+      externalVariantId: 'SAFE-DEL-2',
+      title: 'Safe Delete Camera',
+      sku: 'SAFE-DEL-2',
+      price: 250,
+      inventoryQuantity: 5,
+      status: ChannelProductStatus.ACTIVE,
+    });
+
+    await ProductMapping.create([
+      {
+        organizationId: tenantId,
+        canonicalProductId: prod._id,
+        canonicalVariantId: variant._id,
+        channelConnectionId: connectionId,
+        channelProductId: shCp._id,
+        channelType: ChannelType.SHOPIFY,
+        mappingConfidence: MappingConfidence.EXACT_SKU,
+        status: MappingStatus.MAPPED,
+      },
+      {
+        organizationId: tenantId,
+        canonicalProductId: prod._id,
+        canonicalVariantId: variant._id,
+        channelConnectionId: ebayConn._id,
+        channelProductId: ebCp._id,
+        channelType: ChannelType.EBAY,
+        mappingConfidence: MappingConfidence.EXACT_SKU,
+        status: MappingStatus.MAPPED,
+      },
+    ]);
+
+    // 1. Delete product from platform (defaults deleteFromStores=false -> stores remain untouched)
+    const delRes = await request(app)
+      .post(`/api/v1/products/${prod._id}/unmap-and-delete`)
+      .set('Authorization', `Bearer ${authToken}`)
+      .send({});
+    expect(delRes.status).toBe(200);
+    expect(shopifyDeleteSpy).not.toHaveBeenCalled();
+    expect(ebayDeleteSpy).not.toHaveBeenCalled();
+
+    expect(await CanonicalProduct.findById(prod._id)).toBeNull();
+    expect(await ProductMapping.countDocuments({ organizationId: tenantId, canonicalVariantId: variant._id })).toBe(0);
+    expect((await ChannelProduct.findById(shCp._id).lean())?.status).toBe(ChannelProductStatus.ENDED);
+    expect((await ChannelProduct.findById(ebCp._id).lean())?.status).toBe(ChannelProductStatus.ENDED);
+
+    // 2. Background Shopify & eBay polling MUST NOT resurrect the deleted product
+    const fetchShSpy = vi.spyOn(ShopifyService, 'fetchAllProducts').mockResolvedValue([
+      {
+        id: 888001,
+        title: 'Safe Delete Camera',
+        status: 'active',
+        variants: [{ id: 888002, sku: 'SAFE-DEL-2', price: '250.00', inventory_quantity: 5 }],
+      },
+    ]);
+    vi.spyOn(ShopifyService, 'registerWebhooks').mockResolvedValue(undefined as any);
+    const ebSyncSpy = vi.spyOn(EbayService, 'syncAllEbayProducts').mockImplementation(async (conn: any, orgId: any) => {
+      const res = await EbayIngestionService.ingestItem({
+        organizationId: orgId,
+        connection: conn,
+        ebayItem: {
+          sku: 'SAFE-DEL-2',
+          listingId: '110999888777',
+          title: 'Safe Delete Camera',
+          price: 250,
+          quantity: 5,
+          isPublished: true,
+          offerStatus: 'PUBLISHED',
+        },
+      });
+      return { totalItems: 1, syncedCount: res.mappingId ? 1 : 0, endedCount: 0 };
+    });
+
+    await SyncSchedulerService.runSyncCycle();
+    expect(await CanonicalProduct.findOne({ organizationId: tenantId, masterSku: 'SAFE-DEL-2' })).toBeNull();
+
+    // 3. Explicit user Import from Store brings it back into our platform
+    const reimportRes = await request(app)
+      .post('/api/v1/sync/import-to-canonical')
+      .set('Authorization', `Bearer ${authToken}`)
+      .send({ channelConnectionId: connectionId });
+    expect(reimportRes.status).toBe(200);
+
+    const reimportedProd = await CanonicalProduct.findOne({ organizationId: tenantId, masterSku: 'SAFE-DEL-2' }).lean();
+    expect(reimportedProd).not.toBeNull();
+    const reimportedMap = await ProductMapping.findOne({
+      organizationId: tenantId,
+      canonicalProductId: reimportedProd!._id,
+      channelConnectionId: connectionId,
+    }).lean();
+    expect(reimportedMap?.status).toBe(MappingStatus.MAPPED);
+
+    fetchShSpy.mockRestore();
+    ebSyncSpy.mockRestore();
   });
 });
 

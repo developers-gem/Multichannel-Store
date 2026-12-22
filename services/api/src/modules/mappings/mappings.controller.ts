@@ -251,11 +251,29 @@ export class MappingsController {
         existingMapping.unmappedReason = undefined;
         await existingMapping.save();
 
+        const cleanedMapPayload = { ...(channelProduct.rawPayload || {}) };
+        delete cleanedMapPayload.storeListingPreserved;
+        delete cleanedMapPayload.unmappedAt;
+        delete cleanedMapPayload.platformDeletedAt;
+        channelProduct.status = ChannelProductStatus.ACTIVE;
+        channelProduct.syncStatus = SyncStatus.SYNCED;
+        channelProduct.rawPayload = cleanedMapPayload;
+        await channelProduct.save();
+
         return res.json({
           success: true,
           data: existingMapping,
         });
       }
+
+      const cleanedMapPayload = { ...(channelProduct.rawPayload || {}) };
+      delete cleanedMapPayload.storeListingPreserved;
+      delete cleanedMapPayload.unmappedAt;
+      delete cleanedMapPayload.platformDeletedAt;
+      channelProduct.status = ChannelProductStatus.ACTIVE;
+      channelProduct.syncStatus = SyncStatus.SYNCED;
+      channelProduct.rawPayload = cleanedMapPayload;
+      await channelProduct.save();
 
       const mapping = await ProductMapping.create({
         organizationId: req.tenantId,
@@ -614,28 +632,55 @@ export class MappingsController {
       });
       const remapPrice = remapPricing.finalStorePrice;
 
-      // Re-publish or re-create on the external store if needed
+      // Re-publish or re-link on the external store if needed
       if (conn.channelType === ChannelType.SHOPIFY) {
         const { domain, token } = ShopifyService.getCredentials(conn);
-        const published = await ShopifyService.publishProduct(domain, token, {
-          title: prod.title,
-          description: prod.description,
-          brand: prod.brand,
-          category: prod.category,
-          tags: prod.tags,
-          images: (prod.images || []).map((img: any) => (typeof img === 'string' ? img : img.url)),
-          variants: [
-            {
-              title: variant.title,
-              sku: variant.sku,
-              barcode: variant.barcode,
-              retailPrice: remapPrice,
-              compareAtPrice: variant.compareAtPrice,
-              weight: variant.weight,
-              stockQuantity: stockQty,
-            },
-          ],
-        });
+        let published: any = null;
+
+        // If the original Shopify listing was preserved when unmapping, update & relink it instead of creating a duplicate
+        if (chProd?.rawPayload?.storeListingPreserved && chProd?.externalProductId) {
+          try {
+            published = await ShopifyService.updateProduct(domain, token, chProd.externalProductId, {
+              title: prod.title,
+              description: prod.description,
+              brand: prod.brand,
+              category: prod.category,
+              tags: prod.tags,
+              images: (prod.images || []).map((img: any) => (typeof img === 'string' ? img : img.url)),
+            });
+            if (chProd.externalVariantId) {
+              await ShopifyService.updateVariantPrice(domain, token, chProd.externalVariantId, remapPrice);
+              const invItemId = chProd.rawPayload?.variant?.inventory_item_id;
+              if (invItemId) {
+                await ShopifyService.setInventoryLevel(domain, token, String(invItemId), stockQty);
+              }
+            }
+          } catch {
+            published = null;
+          }
+        }
+
+        if (!published || !published.id) {
+          published = await ShopifyService.publishProduct(domain, token, {
+            title: prod.title,
+            description: prod.description,
+            brand: prod.brand,
+            category: prod.category,
+            tags: prod.tags,
+            images: (prod.images || []).map((img: any) => (typeof img === 'string' ? img : img.url)),
+            variants: [
+              {
+                title: variant.title,
+                sku: variant.sku,
+                barcode: variant.barcode,
+                retailPrice: remapPrice,
+                compareAtPrice: variant.compareAtPrice,
+                weight: variant.weight,
+                stockQuantity: stockQty,
+              },
+            ],
+          });
+        }
 
         if (!published || !published.id) {
           return res.status(502).json({
@@ -646,13 +691,18 @@ export class MappingsController {
 
         const createdVar = published.variants?.[0];
         if (chProd) {
+          const cleanedPayload = { ...(chProd.rawPayload || {}) };
+          delete cleanedPayload.storeListingPreserved;
+          delete cleanedPayload.unmappedAt;
+          delete cleanedPayload.platformDeletedAt;
           chProd.externalProductId = String(published.id);
-          chProd.externalVariantId = createdVar?.id ? String(createdVar.id) : '';
+          chProd.externalVariantId = createdVar?.id ? String(createdVar.id) : (chProd.externalVariantId || '');
           chProd.inventoryQuantity = stockQty;
           chProd.price = remapPrice;
           chProd.status = ChannelProductStatus.ACTIVE;
           chProd.syncStatus = SyncStatus.SYNCED;
           chProd.lastSyncedAt = new Date();
+          chProd.rawPayload = cleanedPayload;
           await chProd.save();
         } else {
           chProd = await ChannelProduct.create({

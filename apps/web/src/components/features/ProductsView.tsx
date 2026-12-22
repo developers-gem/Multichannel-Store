@@ -55,7 +55,7 @@ export function ProductsView({ channelId }: { channelId?: string }) {
     actionLabel?: string;
   } | null>(null);
   const [productToDelete, setProductToDelete] = useState<any | null>(null);
-  const [deleteFromStores, setDeleteFromStores] = useState(true);
+  const [deleteFromStores, setDeleteFromStores] = useState(false);
   const [deletingId, setDeletingId] = useState<string | null>(null);
   const [unmappingChannelId, setUnmappingChannelId] = useState<string | null>(null);
   const [isUnmappingAll, setIsUnmappingAll] = useState(false);
@@ -64,7 +64,7 @@ export function ProductsView({ channelId }: { channelId?: string }) {
   // Multi-select & Bulk deletion states
   const [selectedProductIds, setSelectedProductIds] = useState<string[]>([]);
   const [isBulkDeleteModalOpen, setIsBulkDeleteModalOpen] = useState(false);
-  const [bulkDeleteFromStores, setBulkDeleteFromStores] = useState(true);
+  const [bulkDeleteFromStores, setBulkDeleteFromStores] = useState(false);
   const [bulkDeleteConfirmationText, setBulkDeleteConfirmationText] = useState('');
 
   // Channel filter state: 'ALL' | 'SHOPIFY' | 'EBAY' | 'CUSTOM_STORE' | 'ZERO_MAPPED'
@@ -1740,7 +1740,7 @@ export function ProductsView({ channelId }: { channelId?: string }) {
                             onClick={() => {
                               setProductToDelete(p);
                               setShowPlatformDeleteConfirm(false);
-                              setDeleteFromStores(true);
+                              setDeleteFromStores(false);
                             }}
                             disabled={deleteMutation.isPending && deletingId === p._id}
                             title="Manage channel mappings and unmap from stores"
@@ -3170,7 +3170,7 @@ export function ProductsView({ channelId }: { channelId?: string }) {
             type="button"
             onClick={() => {
               setBulkDeleteConfirmationText('');
-              setBulkDeleteFromStores(true);
+              setBulkDeleteFromStores(false);
               setIsBulkDeleteModalOpen(true);
             }}
             disabled={bulkDeleteMutation.isPending}

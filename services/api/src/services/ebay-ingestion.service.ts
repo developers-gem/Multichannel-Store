@@ -352,7 +352,7 @@ export class EbayIngestionService {
       await channelProduct.save();
     }
 
-    // 5. Establish unique ProductMapping
+    // 5. Establish unique ProductMapping (never override an explicit UNMAPPED status)
     let mapping = await ProductMapping.findOne({
       organizationId,
       $or: [
@@ -415,27 +415,37 @@ export class EbayIngestionService {
         });
       } catch (mapErr: any) {
         if (mapErr.code === 11000) {
-          mapping = await ProductMapping.findOneAndUpdate(
-            {
-              organizationId,
-              canonicalVariantId: variant._id,
-              channelConnectionId: connection._id,
-            },
-            {
-              $set: {
-                canonicalProductId: canonicalProduct._id,
-                channelProductId: channelProduct._id,
-                channelType: ChannelType.EBAY,
-                mappingConfidence: MappingConfidence.EXACT_SKU,
-                syncPrice: true,
-                syncInventory: true,
-                status: MappingStatus.MAPPED,
-                updatedAt: new Date(),
+          const existingByVariant = await ProductMapping.findOne({
+            organizationId,
+            canonicalVariantId: variant._id,
+            channelConnectionId: connection._id,
+          });
+          if (existingByVariant?.status === MappingStatus.UNMAPPED) {
+            mapping = existingByVariant;
+            logger.info(`[eBay Ingestion] Preserving UNMAPPED status for SKU ${cleanSku} on conflict.`);
+          } else {
+            mapping = await ProductMapping.findOneAndUpdate(
+              {
+                organizationId,
+                canonicalVariantId: variant._id,
+                channelConnectionId: connection._id,
               },
-              $unset: { unmappedAt: 1, unmappedReason: 1 },
-            },
-            { new: true, upsert: true }
-          );
+              {
+                $set: {
+                  canonicalProductId: canonicalProduct._id,
+                  channelProductId: channelProduct._id,
+                  channelType: ChannelType.EBAY,
+                  mappingConfidence: MappingConfidence.EXACT_SKU,
+                  syncPrice: true,
+                  syncInventory: true,
+                  status: MappingStatus.MAPPED,
+                  updatedAt: new Date(),
+                },
+                $unset: { unmappedAt: 1, unmappedReason: 1 },
+              },
+              { new: true, upsert: true }
+            );
+          }
         } else {
           throw mapErr;
         }

@@ -800,7 +800,15 @@ export class SyncController {
                   externalProductId: String(prod.id),
                   externalVariantId: String(variant.id),
                 });
-                if (existingCp?.status === ChannelProductStatus.ENDED) continue;
+
+                const cleanedPayload: any = {
+                  ...(existingCp?.rawPayload || {}),
+                  product: prod,
+                  variant,
+                };
+                delete cleanedPayload.storeListingPreserved;
+                delete cleanedPayload.unmappedAt;
+                delete cleanedPayload.platformDeletedAt;
 
                 await ChannelProduct.findOneAndUpdate(
                   {
@@ -819,7 +827,7 @@ export class SyncController {
                     status: ChannelProductStatus.ACTIVE,
                     syncStatus: existingCp?.syncStatus === SyncStatus.OUT_OF_SYNC ? SyncStatus.OUT_OF_SYNC : SyncStatus.SYNCED,
                     lastSyncedAt: new Date(),
-                    rawPayload: { product: prod, variant },
+                    rawPayload: cleanedPayload,
                   },
                   { upsert: true, new: true }
                 );
@@ -848,9 +856,11 @@ export class SyncController {
                 (listingId.length > 0 && !['UNPUBLISHED', 'ENDED', 'INACTIVE', 'OUT_OF_STOCK'].includes(String(item.offerStatus || '').toUpperCase()))
               );
 
-              if (!isLiveActive || isItemTombstoned(cleanSku, listingId)) {
+              // Explicit user-triggered Import from Store brings back live store listings even if previously unmapped/deleted locally
+              if (!isLiveActive) {
                 continue;
               }
+              void isItemTombstoned;
 
               if (cleanSku) activeSkus.add(cleanSku);
               if (listingId) activeListingIds.add(listingId);
@@ -1233,9 +1243,6 @@ export class SyncController {
               });
 
               if (existingMapping) {
-                if (existingMapping.status === MappingStatus.UNMAPPED && !forceReimport) {
-                  continue;
-                }
                 existingMapping.canonicalProductId = canonicalProduct._id;
                 existingMapping.canonicalVariantId = variant._id;
                 existingMapping.channelConnectionId = conn._id;
@@ -1249,6 +1256,10 @@ export class SyncController {
                 existingMapping.unmappedAt = undefined;
                 existingMapping.unmappedReason = undefined;
                 await existingMapping.save();
+                await ProductMapping.updateOne(
+                  { _id: existingMapping._id },
+                  { $unset: { unmappedAt: 1, unmappedReason: 1 } }
+                );
               } else {
                 await ProductMapping.findOneAndUpdate(
                   {

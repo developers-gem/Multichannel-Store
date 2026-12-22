@@ -155,17 +155,17 @@ export function MappingsView({ channelId }: { channelId?: string }) {
     },
   });
 
-  // Unmap single
+  // Unmap single (keep live store listing intact on Shopify/eBay)
   const unmapMutation = useMutation({
     mutationFn: async (id: string) => {
-      const res: any = await api.delete(`/mappings/${id}`);
+      const res: any = await api.delete(`/mappings/${id}?deleteFromStore=false`);
       return res.data;
     },
     onSuccess: (data: any) => {
       invalidateAllMappingQueries();
       setImportNotification({
         type: 'success',
-        message: data?.message || data?.data?.message || 'Product listing unmapped and deleted from store',
+        message: data?.message || data?.data?.message || 'Product listing unmapped from platform (store listing preserved)',
       });
       setTimeout(() => setImportNotification(null), 8000);
     },
@@ -178,17 +178,18 @@ export function MappingsView({ channelId }: { channelId?: string }) {
     },
   });
 
-  // Reset / Unmap All
+  // Reset / Unmap All (keep live store listings intact on Shopify/eBay)
   const unmapAllMutation = useMutation({
     mutationFn: async () => {
-      const res: any = await api.delete(`/mappings${chOnlyParam}`);
+      const sep = chOnlyParam ? '&' : '?';
+      const res: any = await api.delete(`/mappings${chOnlyParam}${sep}deleteFromStore=false`);
       return res.data;
     },
     onSuccess: (data: any) => {
       invalidateAllMappingQueries();
       setImportNotification({
         type: 'success',
-        message: data?.message || data?.data?.message || 'All listings unmapped and removed from stores',
+        message: data?.message || data?.data?.message || 'All listings unmapped from platform (store listings preserved)',
       });
       setTimeout(() => setImportNotification(null), 8000);
     },

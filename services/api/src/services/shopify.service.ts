@@ -537,7 +537,11 @@ export class ShopifyService {
     let mappedCount = 0;
     let canonicalProduct: any = null;
 
-    // 0. Check if this Shopify product was already mapped to a Canonical Product
+    const variantSkus = variants
+      .map((v: any) => (v.sku && String(v.sku).trim().toUpperCase()) || '')
+      .filter(Boolean);
+
+    // 0. Check if this Shopify product was already mapped or tombstoned (ENDED)
     const existingChannelProducts = await ChannelProduct.find({
       organizationId,
       channelConnectionId: connection._id,
@@ -545,6 +549,7 @@ export class ShopifyService {
         { externalProductId: productId },
         { externalListingId: productId },
         ...(variants.map((v: any) => ({ externalVariantId: String(v.id) }))),
+        ...(variantSkus.length > 0 ? [{ sku: { $in: variantSkus } }] : []),
       ],
     });
 
@@ -733,6 +738,19 @@ export class ShopifyService {
         if (existingVariants.length === 1) {
           canonicalVariant = existingVariants[0];
         }
+      }
+
+      // Respect explicit UNMAPPED status even if looked up by (canonicalVariantId, channelConnectionId) instead of channelProductId
+      if (!existingMapping && canonicalVariant) {
+        existingMapping = await ProductMapping.findOne({
+          organizationId,
+          canonicalVariantId: canonicalVariant._id,
+          channelConnectionId: connection._id,
+        });
+      }
+
+      if (existingMapping?.status === MappingStatus.UNMAPPED) {
+        continue;
       }
 
       const existingInv = canonicalVariant

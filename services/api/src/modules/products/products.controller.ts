@@ -1063,19 +1063,20 @@ export class ProductsController {
         }
 
         if (chProd?._id) {
-          if (conn.channelType === ChannelType.EBAY) {
-            await ChannelProduct.findByIdAndUpdate(chProd._id, {
-              $set: {
-                status: ChannelProductStatus.ENDED,
-                syncStatus: SyncStatus.OUT_OF_SYNC,
+          await ChannelProduct.findByIdAndUpdate(chProd._id, {
+            $set: {
+              status: ChannelProductStatus.ENDED,
+              syncStatus: SyncStatus.OUT_OF_SYNC,
+              rawPayload: {
+                ...(chProd.rawPayload || {}),
+                storeListingPreserved: false,
+                platformDeletedAt: new Date().toISOString(),
               },
-            });
-          } else {
-            await ChannelProduct.deleteOne({ _id: chProd._id });
-          }
+            },
+          });
         }
       } else {
-        // Unmap only: keep store listing alive on eBay / Shopify, only detach mapping
+        // Unmap only: keep store listing alive on eBay / Shopify, mark ENDED tombstone locally so background sync skips it
         if (conn.channelType === ChannelType.SHOPIFY) {
           unmappedStores.push(`Shopify (${conn.name})`);
         } else if (conn.channelType === ChannelType.EBAY) {
@@ -1088,7 +1089,13 @@ export class ProductsController {
         if (chProd?._id) {
           await ChannelProduct.findByIdAndUpdate(chProd._id, {
             $set: {
+              status: ChannelProductStatus.ENDED,
               syncStatus: SyncStatus.OUT_OF_SYNC,
+              rawPayload: {
+                ...(chProd.rawPayload || {}),
+                storeListingPreserved: true,
+                platformDeletedAt: new Date().toISOString(),
+              },
             },
           });
         }
@@ -1170,7 +1177,7 @@ export class ProductsController {
   static async unmapChannel(req: Request, res: Response) {
     try {
       const { id } = req.params;
-      const { channelConnectionId, deleteFromStore = true } = req.body;
+      const { channelConnectionId, deleteFromStore = false } = req.body;
 
       if (!channelConnectionId) {
         return res.status(400).json({
@@ -1259,36 +1266,56 @@ export class ProductsController {
           }
 
           if (chProd?._id) {
-            if (conn.channelType === ChannelType.EBAY) {
-              await ChannelProduct.findByIdAndUpdate(chProd._id, {
-                $set: {
-                  status: ChannelProductStatus.ENDED,
-                  syncStatus: SyncStatus.OUT_OF_SYNC,
+            await ChannelProduct.findByIdAndUpdate(chProd._id, {
+              $set: {
+                status: ChannelProductStatus.ENDED,
+                syncStatus: SyncStatus.OUT_OF_SYNC,
+                rawPayload: {
+                  ...(chProd.rawPayload || {}),
+                  storeListingPreserved: false,
+                  unmappedAt: new Date().toISOString(),
                 },
-              });
-            } else {
-              await ChannelProduct.deleteOne({ _id: chProd._id });
-            }
+              },
+            });
           }
         } else {
-          // Detach only: keep store listing active
+          // Detach only: keep store listing active on Shopify/eBay and record ENDED tombstone locally
           if (chProd?._id) {
             await ChannelProduct.findByIdAndUpdate(chProd._id, {
-              $set: { syncStatus: SyncStatus.OUT_OF_SYNC },
+              $set: {
+                status: ChannelProductStatus.ENDED,
+                syncStatus: SyncStatus.OUT_OF_SYNC,
+                rawPayload: {
+                  ...(chProd.rawPayload || {}),
+                  storeListingPreserved: true,
+                  unmappedAt: new Date().toISOString(),
+                },
+              },
             });
           }
         }
       }
 
-      // Delete only the ProductMapping records for this specific channel
-      await ProductMapping.deleteMany({
-        organizationId: req.tenantId,
-        channelConnectionId,
-        $or: [
-          { canonicalProductId: product._id },
-          { canonicalVariantId: { $in: variantIds } },
-        ],
-      });
+      // Mark ProductMapping as UNMAPPED (instead of deleting) so background sync never auto-remaps until explicitly imported/mapped
+      await ProductMapping.updateMany(
+        {
+          organizationId: req.tenantId,
+          channelConnectionId,
+          $or: [
+            { canonicalProductId: product._id },
+            { canonicalVariantId: { $in: variantIds } },
+          ],
+        },
+        {
+          $set: {
+            status: MappingStatus.UNMAPPED,
+            unmappedAt: new Date(),
+            unmappedReason: doDeleteStoreListing
+              ? 'Unmapped and removed from store'
+              : 'Unmapped from platform (store listing preserved)',
+          },
+        }
+      );
 
       // Count remaining active mappings for this product
       const remainingMappings = await ProductMapping.countDocuments({
@@ -1334,9 +1361,9 @@ export class ProductsController {
     try {
       const { id } = req.params;
       const deleteFromStores =
-        req.body?.deleteFromStores !== false &&
-        req.query?.deleteFromStores !== 'false' &&
-        req.body?.deleteFromStores !== 'false';
+        req.body?.deleteFromStores === true ||
+        req.body?.deleteFromStores === 'true' ||
+        req.query?.deleteFromStores === 'true';
 
       const product = await CanonicalProduct.findOne({
         _id: id,
@@ -1409,35 +1436,55 @@ export class ProductsController {
           }
 
           if (chProd?._id) {
-            if (conn.channelType === ChannelType.EBAY) {
-              await ChannelProduct.findByIdAndUpdate(chProd._id, {
-                $set: {
-                  status: ChannelProductStatus.ENDED,
-                  syncStatus: SyncStatus.OUT_OF_SYNC,
+            await ChannelProduct.findByIdAndUpdate(chProd._id, {
+              $set: {
+                status: ChannelProductStatus.ENDED,
+                syncStatus: SyncStatus.OUT_OF_SYNC,
+                rawPayload: {
+                  ...(chProd.rawPayload || {}),
+                  storeListingPreserved: false,
+                  unmappedAt: new Date().toISOString(),
                 },
-              });
-            } else {
-              await ChannelProduct.deleteOne({ _id: chProd._id });
-            }
+              },
+            });
           }
         } else {
           unmappedStores.push(conn.name);
           if (chProd?._id) {
             await ChannelProduct.findByIdAndUpdate(chProd._id, {
-              $set: { syncStatus: SyncStatus.OUT_OF_SYNC },
+              $set: {
+                status: ChannelProductStatus.ENDED,
+                syncStatus: SyncStatus.OUT_OF_SYNC,
+                rawPayload: {
+                  ...(chProd.rawPayload || {}),
+                  storeListingPreserved: true,
+                  unmappedAt: new Date().toISOString(),
+                },
+              },
             });
           }
         }
       }
 
-      // Delete all ProductMapping records for this product
-      await ProductMapping.deleteMany({
-        organizationId: req.tenantId,
-        $or: [
-          { canonicalProductId: product._id },
-          { canonicalVariantId: { $in: variantIds } },
-        ],
-      });
+      // Mark all ProductMapping records for this product as UNMAPPED so background sync skips them
+      await ProductMapping.updateMany(
+        {
+          organizationId: req.tenantId,
+          $or: [
+            { canonicalProductId: product._id },
+            { canonicalVariantId: { $in: variantIds } },
+          ],
+        },
+        {
+          $set: {
+            status: MappingStatus.UNMAPPED,
+            unmappedAt: new Date(),
+            unmappedReason: deleteFromStores
+              ? 'Unmapped from all stores and removed from stores'
+              : 'Unmapped from all stores (store listings preserved)',
+          },
+        }
+      );
 
       // DO NOT delete CanonicalProduct, ProductVariant, InventoryItem!
       const storeDetails =
@@ -1476,9 +1523,9 @@ export class ProductsController {
     try {
       const { id } = req.params;
       const deleteFromStores =
-        req.body?.deleteFromStores !== false &&
-        req.query?.deleteFromStores !== 'false' &&
-        req.body?.deleteFromStores !== 'false';
+        req.body?.deleteFromStores === true ||
+        req.body?.deleteFromStores === 'true' ||
+        req.query?.deleteFromStores === 'true';
 
       const result = await ProductsController.executeProductDeletion(
         id,
@@ -1532,7 +1579,7 @@ export class ProductsController {
   // POST /api/v1/products/bulk-delete
   static async bulkDelete(req: Request, res: Response) {
     try {
-      const { productIds, deleteFromStores = true } = req.body;
+      const { productIds, deleteFromStores = false } = req.body;
 
       if (!Array.isArray(productIds) || productIds.length === 0) {
         return res.status(400).json({
