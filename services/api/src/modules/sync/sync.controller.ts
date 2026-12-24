@@ -780,6 +780,9 @@ export class SyncController {
       let mappedCount = 0;
 
       for (const conn of connections) {
+        let ebayLiveFetchSucceeded = false;
+        const liveEbayChannelProductIds: any[] = [];
+
         // Fetch latest products from channel
         if (conn.channelType === ChannelType.SHOPIFY) {
           try {
@@ -839,11 +842,11 @@ export class SyncController {
         } else if (conn.channelType === ChannelType.EBAY) {
           try {
             const { host, token } = await EbayService.getValidCredentials(conn);
-            const items = await EbayService.getInventoryItems(host, token, 100, conn);
+            const { items, hadError } = await EbayService.getInventoryItemsWithStatus(host, token, 100, conn);
             const activeSkus = new Set<string>();
             const activeListingIds = new Set<string>();
 
-            // Respect local ENDED tombstones so deleted/unmapped items are never resurrected
+            // Respect local ENDED tombstones helper
             const isItemTombstoned = await EbayService.getEndedTombstoneMatcher(req.tenantId, conn._id);
 
             for (const item of items) {
@@ -851,13 +854,35 @@ export class SyncController {
               const listingId = String(item.listingId || '').trim();
               const cleanSku = (sku || (listingId ? `EBAY-${listingId}` : `EBAY-ITEM-${Date.now()}`)).toUpperCase().trim();
               const isLiveActive = Boolean(
-                item.isPublished === true ||
-                item.offerStatus === 'PUBLISHED' ||
-                (listingId.length > 0 && !['UNPUBLISHED', 'ENDED', 'INACTIVE', 'OUT_OF_STOCK'].includes(String(item.offerStatus || '').toUpperCase()))
+                item.inTradingActiveList !== false &&
+                (
+                  item.isPublished === true ||
+                  item.offerStatus === 'PUBLISHED' ||
+                  (listingId.length > 0 && !['UNPUBLISHED', 'ENDED', 'INACTIVE', 'OUT_OF_STOCK'].includes(String(item.offerStatus || '').toUpperCase()))
+                )
               );
 
-              // Explicit user-triggered Import from Store brings back live store listings even if previously unmapped/deleted locally
+              // Explicit user-triggered Import from Store only imports genuinely live store listings;
+              // stale/ended/unlisted items are NEVER imported into Master Products.
               if (!isLiveActive) {
+                if (!hadError && (cleanSku || listingId)) {
+                  await ChannelProduct.updateMany(
+                    {
+                      organizationId: req.tenantId,
+                      channelConnectionId: conn._id,
+                      $or: [
+                        ...(cleanSku ? [{ sku: cleanSku }] : []),
+                        ...(listingId ? [{ externalProductId: listingId }, { externalListingId: listingId }] : []),
+                      ],
+                    },
+                    {
+                      $set: {
+                        status: ChannelProductStatus.ENDED,
+                        syncStatus: SyncStatus.OUT_OF_SYNC,
+                      },
+                    }
+                  );
+                }
                 continue;
               }
               void isItemTombstoned;
@@ -865,7 +890,7 @@ export class SyncController {
               if (cleanSku) activeSkus.add(cleanSku);
               if (listingId) activeListingIds.add(listingId);
 
-              await ChannelProduct.findOneAndUpdate(
+              const upsertedCp = await ChannelProduct.findOneAndUpdate(
                 {
                   organizationId: req.tenantId,
                   channelConnectionId: conn._id,
@@ -902,41 +927,48 @@ export class SyncController {
                 },
                 { upsert: true, new: true }
               );
+              if (upsertedCp?._id) {
+                liveEbayChannelProductIds.push(upsertedCp._id);
+              }
             }
 
-            // Reconcile ended/deleted eBay listings
-            const existingChannelProds = await ChannelProduct.find({
-              organizationId: req.tenantId,
-              channelConnectionId: conn._id,
-              status: { $in: [ChannelProductStatus.ACTIVE, ChannelProductStatus.DRAFT] },
-            });
+            ebayLiveFetchSucceeded = !hadError;
 
-            for (const cp of existingChannelProds) {
-              const cpSku = (cp.sku || '').toUpperCase().trim();
-              const cpListingId = String(cp.externalListingId || cp.externalProductId || '').trim();
-              const isStillActive =
-                (cpSku && activeSkus.has(cpSku)) ||
-                (cpListingId && activeListingIds.has(cpListingId));
+            // Reconcile ended/deleted eBay listings only when eBay API responded cleanly
+            if (!hadError) {
+              const existingChannelProds = await ChannelProduct.find({
+                organizationId: req.tenantId,
+                channelConnectionId: conn._id,
+                status: { $in: [ChannelProductStatus.ACTIVE, ChannelProductStatus.DRAFT] },
+              });
 
-              if (!isStillActive) {
-                cp.status = ChannelProductStatus.ENDED;
-                cp.syncStatus = SyncStatus.OUT_OF_SYNC;
-                await cp.save();
+              for (const cp of existingChannelProds) {
+                const cpSku = (cp.sku || '').toUpperCase().trim();
+                const cpListingId = String(cp.externalListingId || cp.externalProductId || '').trim();
+                const isStillActive =
+                  (cpSku && activeSkus.has(cpSku)) ||
+                  (cpListingId && activeListingIds.has(cpListingId));
 
-                await ProductMapping.updateMany(
-                  {
-                    organizationId: req.tenantId,
-                    channelProductId: cp._id,
-                    status: MappingStatus.MAPPED,
-                  },
-                  {
-                    $set: {
-                      status: MappingStatus.UNMAPPED,
-                      unmappedAt: new Date(),
-                      unmappedReason: 'Listing ended or removed from eBay store',
+                if (!isStillActive) {
+                  cp.status = ChannelProductStatus.ENDED;
+                  cp.syncStatus = SyncStatus.OUT_OF_SYNC;
+                  await cp.save();
+
+                  await ProductMapping.updateMany(
+                    {
+                      organizationId: req.tenantId,
+                      channelProductId: cp._id,
+                      status: MappingStatus.MAPPED,
                     },
-                  }
-                );
+                    {
+                      $set: {
+                        status: MappingStatus.UNMAPPED,
+                        unmappedAt: new Date(),
+                        unmappedReason: 'Listing ended or removed from eBay store',
+                      },
+                    }
+                  );
+                }
               }
             }
           } catch (fetchErr: any) {
@@ -944,11 +976,22 @@ export class SyncController {
           }
         }
 
-        const channelProducts = await ChannelProduct.find({
+        const channelProdQuery: any = {
           organizationId: req.tenantId,
           channelConnectionId: conn._id,
-          status: { $nin: [ChannelProductStatus.ENDED, ChannelProductStatus.UNPUBLISHED] },
-        });
+          status: {
+            $nin: [
+              ChannelProductStatus.ENDED,
+              ChannelProductStatus.UNPUBLISHED,
+              ChannelProductStatus.ERROR,
+              ChannelProductStatus.DRAFT,
+            ],
+          },
+        };
+        if (conn.channelType === ChannelType.EBAY && ebayLiveFetchSucceeded) {
+          channelProdQuery._id = { $in: liveEbayChannelProductIds };
+        }
+        const channelProducts = await ChannelProduct.find(channelProdQuery);
 
         // Group channel products by externalProductId
         const productMap = new Map<string, any[]>();
@@ -1233,32 +1276,45 @@ export class SyncController {
             }
 
             // Safely establish unique 1:1 ProductMapping without duplicate key collisions
+            const applyMappingSet = {
+              canonicalProductId: canonicalProduct._id,
+              canonicalVariantId: variant._id,
+              channelConnectionId: conn._id,
+              channelProductId: item._id,
+              channelType: conn.channelType,
+              mappingConfidence: MappingConfidence.EXACT_SKU,
+              syncPrice: true,
+              syncInventory: true,
+              status: MappingStatus.MAPPED,
+              updatedAt: new Date(),
+            };
             try {
-              let existingMapping = await ProductMapping.findOne({
+              const byChannelProd = await ProductMapping.findOne({
                 organizationId: req.tenantId,
-                $or: [
-                  { channelProductId: item._id },
-                  { canonicalVariantId: variant._id, channelConnectionId: conn._id },
-                ],
+                channelProductId: item._id,
               });
+              const byVariantConn = await ProductMapping.findOne({
+                organizationId: req.tenantId,
+                canonicalVariantId: variant._id,
+                channelConnectionId: conn._id,
+              }).sort({ status: 1, updatedAt: -1 });
 
-              if (existingMapping) {
-                existingMapping.canonicalProductId = canonicalProduct._id;
-                existingMapping.canonicalVariantId = variant._id;
-                existingMapping.channelConnectionId = conn._id;
-                existingMapping.channelProductId = item._id;
-                existingMapping.channelType = conn.channelType;
-                existingMapping.mappingConfidence = MappingConfidence.EXACT_SKU;
-                existingMapping.syncPrice = true;
-                existingMapping.syncInventory = true;
-                existingMapping.status = MappingStatus.MAPPED;
-                existingMapping.updatedAt = new Date();
-                existingMapping.unmappedAt = undefined;
-                existingMapping.unmappedReason = undefined;
-                await existingMapping.save();
+              if (
+                byChannelProd &&
+                byVariantConn &&
+                byChannelProd._id.toString() !== byVariantConn._id.toString()
+              ) {
+                await ProductMapping.deleteOne({ _id: byChannelProd._id });
+              }
+
+              const targetMapping = byVariantConn || byChannelProd;
+              if (targetMapping) {
                 await ProductMapping.updateOne(
-                  { _id: existingMapping._id },
-                  { $unset: { unmappedAt: 1, unmappedReason: 1 } }
+                  { _id: targetMapping._id },
+                  {
+                    $set: applyMappingSet,
+                    $unset: { unmappedAt: 1, unmappedReason: 1 },
+                  }
                 );
               } else {
                 await ProductMapping.findOneAndUpdate(
@@ -1268,16 +1324,7 @@ export class SyncController {
                     channelConnectionId: conn._id,
                   },
                   {
-                    $set: {
-                      canonicalProductId: canonicalProduct._id,
-                      channelProductId: item._id,
-                      channelType: conn.channelType,
-                      mappingConfidence: MappingConfidence.EXACT_SKU,
-                      syncPrice: true,
-                      syncInventory: true,
-                      status: MappingStatus.MAPPED,
-                      updatedAt: new Date(),
-                    },
+                    $set: applyMappingSet,
                     $unset: { unmappedAt: 1, unmappedReason: 1 },
                   },
                   { upsert: true, new: true }
@@ -1285,7 +1332,27 @@ export class SyncController {
               }
               mappedCount++;
             } catch (mapErr: any) {
-              logger.warn(`Could not establish mapping for channel product ${item._id}: ${mapErr.message}`);
+              if (mapErr?.code === 11000) {
+                try {
+                  await ProductMapping.deleteMany({
+                    organizationId: req.tenantId,
+                    $or: [
+                      { channelProductId: item._id },
+                      {
+                        canonicalVariantId: variant._id,
+                        channelConnectionId: conn._id,
+                        status: MappingStatus.MAPPED,
+                      },
+                    ],
+                  });
+                  await ProductMapping.create(applyMappingSet);
+                  mappedCount++;
+                } catch (retryErr: any) {
+                  logger.warn(`Could not resolve mapping conflict for channel product ${item._id}: ${retryErr.message}`);
+                }
+              } else {
+                logger.warn(`Could not establish mapping for channel product ${item._id}: ${mapErr.message}`);
+              }
             }
           }
         }

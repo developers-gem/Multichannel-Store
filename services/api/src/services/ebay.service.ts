@@ -2022,6 +2022,7 @@ export class EbayService {
       }
 
       // 4. Query Trading API GetMyeBaySelling to discover active listings created directly on eBay Seller Hub
+      const matchedKeys = new Set<string>();
       try {
         const tradResult = await this.fetchActiveListingsFromTradingApiWithStatus(host, token, connectionOrMarketplace);
         tradingFetchFailed = tradResult.hadError;
@@ -2042,7 +2043,9 @@ export class EbayService {
           }
 
           if (matchedKey) {
+            matchedKeys.add(matchedKey);
             const existing = itemsMap.get(matchedKey)!;
+            existing.inTradingActiveList = true;
             existing.listingId = tListingId || existing.listingId;
             existing.isPublished = true;
             existing.offerStatus = 'PUBLISHED';
@@ -2053,7 +2056,23 @@ export class EbayService {
             if (existing.images.length === 0 && tItem.images.length > 0) existing.images = tItem.images;
           } else {
             const mapKey = tSku || `ITEM-${tListingId}`;
-            itemsMap.set(mapKey, tItem);
+            matchedKeys.add(mapKey);
+            itemsMap.set(mapKey, {
+              ...tItem,
+              inTradingActiveList: true,
+            });
+          }
+        }
+
+        // When Trading API ActiveList succeeded cleanly, any REST-only inventory_item/offer NOT in ActiveList
+        // is stale/ended/unpublished on the live eBay store and must NOT be treated as an active store listing.
+        if (!tradingFetchFailed) {
+          for (const [k, existing] of itemsMap.entries()) {
+            if (!matchedKeys.has(k)) {
+              existing.inTradingActiveList = false;
+              existing.isPublished = false;
+              existing.offerStatus = existing.offerStatus === 'PUBLISHED' ? 'ENDED' : (existing.offerStatus || 'UNPUBLISHED');
+            }
           }
         }
       } catch (tradErr: any) {
@@ -2430,9 +2449,12 @@ export class EbayService {
       const listingId = String(item.listingId || '').trim();
       const cleanSku = (rawSku || (listingId ? `EBAY-${listingId}` : '')).toUpperCase().trim();
       const isLiveActive = Boolean(
-        item.isPublished === true ||
-        item.offerStatus === 'PUBLISHED' ||
-        (listingId.length > 0 && !['UNPUBLISHED', 'ENDED', 'INACTIVE', 'OUT_OF_STOCK'].includes(String(item.offerStatus || '').toUpperCase()))
+        item.inTradingActiveList !== false &&
+        (
+          item.isPublished === true ||
+          item.offerStatus === 'PUBLISHED' ||
+          (listingId.length > 0 && !['UNPUBLISHED', 'ENDED', 'INACTIVE', 'OUT_OF_STOCK'].includes(String(item.offerStatus || '').toUpperCase()))
+        )
       );
       if (isLiveActive && !isItemTombstoned(cleanSku, listingId)) {
         if (cleanSku) activeSkus.add(cleanSku);

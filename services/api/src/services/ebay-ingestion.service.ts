@@ -155,9 +155,12 @@ export class EbayIngestionService {
     const wasOutOfSync = Boolean(channelProduct && channelProduct.syncStatus === SyncStatus.OUT_OF_SYNC);
 
     const isLiveActive = Boolean(
-      ebayItem.isPublished === true ||
-      ebayItem.offerStatus === 'PUBLISHED' ||
-      (listingId && listingId.length > 0 && !['UNPUBLISHED', 'ENDED', 'INACTIVE', 'OUT_OF_STOCK'].includes(String(ebayItem.offerStatus || '').toUpperCase()))
+      ebayItem.inTradingActiveList !== false &&
+      (
+        ebayItem.isPublished === true ||
+        ebayItem.offerStatus === 'PUBLISHED' ||
+        (listingId && listingId.length > 0 && !['UNPUBLISHED', 'ENDED', 'INACTIVE', 'OUT_OF_STOCK'].includes(String(ebayItem.offerStatus || '').toUpperCase()))
+      )
     );
 
     const channelProductPayload: any = {

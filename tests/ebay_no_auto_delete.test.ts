@@ -3,6 +3,8 @@ import request from 'supertest';
 import mongoose from 'mongoose';
 import app from '../services/api/src/index';
 import {
+  CanonicalProduct,
+  ProductVariant,
   ChannelConnection,
   ChannelProduct,
   ProductMapping,
@@ -415,6 +417,229 @@ describe('eBay Push Persistence & No Auto-Deletion Safeguards', () => {
     expect(res.success).toBe(true);
     expect(res.listingId).toBe(newListingId);
     expect(deletedCalls).toContain('/sell/inventory/v1/offer/stale-offer-1');
+  });
+
+  it('imports ONLY genuinely live eBay store listings from ActiveList, blocks stale REST offers/DB leftovers, and resolves mapping conflicts', async () => {
+    const staleSku = 'TECH-SAMPLE-02';
+    const liveSku = 'LIVE-EBAY-UK-01';
+    const liveListingId = '227699112233';
+
+    vi.spyOn(EbayService, 'getValidCredentials').mockResolvedValue({
+      host: 'api.ebay.com',
+      token: 'mock-ebay-token-persist',
+      isSandbox: false,
+    });
+
+    // Mock REST API having BOTH a stale ended offer (TECH-SAMPLE-02) and the live item
+    vi.spyOn(EbayService, 'getClient').mockReturnValue({
+      get: vi.fn().mockImplementation((url: string) => {
+        if (url.startsWith('/sell/inventory/v1/inventory_item')) {
+          return Promise.resolve({
+            data: {
+              inventoryItems: [
+                {
+                  sku: staleSku,
+                  product: { title: 'Mechanical Gaming Keyboard', description: 'Stale REST item', imageUrls: [] },
+                  availability: { shipToLocationAvailability: { quantity: 8 } },
+                },
+                {
+                  sku: liveSku,
+                  product: { title: 'Live HP 305 Ink', description: 'Real live store listing', imageUrls: [] },
+                  availability: { shipToLocationAvailability: { quantity: 10 } },
+                },
+              ],
+              total: 2,
+            },
+          });
+        }
+        if (url.startsWith('/sell/inventory/v1/offer')) {
+          return Promise.resolve({
+            data: {
+              offers: [
+                {
+                  sku: staleSku,
+                  offerId: 'stale-rest-offer-1',
+                  marketplaceId: 'EBAY_GB',
+                  status: 'PUBLISHED',
+                  listing: { listingId: '999888777666' },
+                  pricingSummary: { price: { value: '103.49', currency: 'GBP' } },
+                },
+                {
+                  sku: liveSku,
+                  offerId: 'live-rest-offer-2',
+                  marketplaceId: 'EBAY_GB',
+                  status: 'PUBLISHED',
+                  listing: { listingId: liveListingId },
+                  pricingSummary: { price: { value: '24.99', currency: 'GBP' } },
+                },
+              ],
+              total: 2,
+            },
+          });
+        }
+        return Promise.resolve({ data: {} });
+      }),
+    } as any);
+
+    // Mock GetMyeBaySelling ActiveList returning ONLY liveSku (TECH-SAMPLE-02 is NOT on the live store!)
+    vi.spyOn(EbayService, 'fetchActiveListingsFromTradingApiWithStatus').mockResolvedValue({
+      hadError: false,
+      items: [
+        {
+          sku: liveSku,
+          title: 'Live HP 305 Ink',
+          description: 'Real live store listing',
+          price: 24.99,
+          currency: 'GBP',
+          listingId: liveListingId,
+          offerId: '',
+          offerStatus: 'PUBLISHED',
+          isPublished: true,
+          quantity: 10,
+          images: [],
+          aspects: {},
+        },
+      ],
+    });
+
+    // Also plant a stale ERROR leftover in MongoDB and a conflicting stale UNMAPPED ProductMapping for liveSku
+    await ChannelProduct.create({
+      organizationId,
+      channelConnectionId: ebayConnection._id,
+      channelType: ChannelType.EBAY,
+      externalProductId: '888777666555',
+      externalVariantId: 'STALE-ERR-SKU',
+      title: 'Stale Errored Leftover',
+      sku: 'STALE-ERR-SKU',
+      price: 50,
+      inventoryQuantity: 1,
+      status: ChannelProductStatus.ERROR,
+      syncStatus: SyncStatus.FAILED,
+    });
+
+    const liveCp = await ChannelProduct.create({
+      organizationId,
+      channelConnectionId: ebayConnection._id,
+      channelType: ChannelType.EBAY,
+      externalProductId: liveListingId,
+      externalVariantId: liveSku,
+      externalListingId: liveListingId,
+      title: 'Live HP 305 Ink',
+      sku: liveSku,
+      price: 24.99,
+      inventoryQuantity: 10,
+      status: ChannelProductStatus.ACTIVE,
+      syncStatus: SyncStatus.SYNCED,
+    });
+    const dummyProd = await CanonicalProduct.create({
+      organizationId,
+      title: 'Live HP 305 Ink',
+      masterSku: liveSku,
+      defaultRetailPrice: 24.99,
+    });
+    const liveVar = await ProductVariant.create({
+      organizationId,
+      canonicalProductId: dummyProd._id,
+      title: 'Live HP 305 Ink',
+      sku: liveSku,
+      costPrice: 24.99,
+      profit: 0,
+      retailPrice: 24.99,
+    });
+    // Stale UNMAPPED mapping occupying channelProductId while a second conflict could exist
+    await ProductMapping.create({
+      organizationId,
+      canonicalProductId: dummyProd._id,
+      canonicalVariantId: liveVar._id,
+      channelConnectionId: ebayConnection._id,
+      channelProductId: liveCp._id,
+      channelType: ChannelType.EBAY,
+      mappingConfidence: MappingConfidence.EXACT_SKU,
+      status: MappingStatus.UNMAPPED,
+      unmappedReason: 'Old stale unmap',
+    });
+
+    const importRes = await request(app)
+      .post('/api/v1/sync/import-to-canonical')
+      .set('Authorization', `Bearer ${authToken}`)
+      .send({ channelConnectionId: ebayConnection._id.toString() });
+
+    expect(importRes.status).toBe(200);
+
+    // 1. Stale REST offer TECH-SAMPLE-02 and STALE-ERR-SKU must NOT be imported into Master Catalog
+    expect(await CanonicalProduct.findOne({ organizationId, masterSku: staleSku })).toBeNull();
+    expect(await CanonicalProduct.findOne({ organizationId, masterSku: 'STALE-ERR-SKU' })).toBeNull();
+
+    // 2. Live store product MUST be present AND cleanly MAPPED to the eBay channel
+    const liveMap = await ProductMapping.findOne({
+      organizationId,
+      canonicalVariantId: liveVar._id,
+      channelConnectionId: ebayConnection._id,
+    }).lean();
+    expect(liveMap?.status).toBe(MappingStatus.MAPPED);
+    expect(String(liveMap?.channelProductId)).toBe(liveCp._id.toString());
+  });
+
+  it('does NOT falsely mark live eBay listings as ENDED/UNMAPPED if importToCanonical receives hadError: true', async () => {
+    const activeSku = 'SAFE-ACTIVE-DURING-ERR';
+    const activeProd = await CanonicalProduct.create({
+      organizationId,
+      title: 'Protected Live eBay Product',
+      masterSku: activeSku,
+      defaultRetailPrice: 39.99,
+    });
+    const activeVar = await ProductVariant.create({
+      organizationId,
+      canonicalProductId: activeProd._id,
+      title: 'Protected Live eBay Product',
+      sku: activeSku,
+      costPrice: 39.99,
+      profit: 0,
+      retailPrice: 39.99,
+    });
+    const activeCp = await ChannelProduct.create({
+      organizationId,
+      channelConnectionId: ebayConnection._id,
+      channelType: ChannelType.EBAY,
+      externalProductId: '227611223344',
+      externalVariantId: activeSku,
+      externalListingId: '227611223344',
+      title: 'Protected Live eBay Product',
+      sku: activeSku,
+      price: 39.99,
+      inventoryQuantity: 5,
+      status: ChannelProductStatus.ACTIVE,
+      syncStatus: SyncStatus.SYNCED,
+    });
+    const activeMap = await ProductMapping.create({
+      organizationId,
+      canonicalProductId: activeProd._id,
+      canonicalVariantId: activeVar._id,
+      channelConnectionId: ebayConnection._id,
+      channelProductId: activeCp._id,
+      channelType: ChannelType.EBAY,
+      mappingConfidence: MappingConfidence.EXACT_SKU,
+      status: MappingStatus.MAPPED,
+    });
+
+    vi.spyOn(EbayService, 'getValidCredentials').mockResolvedValue({
+      host: 'api.ebay.com',
+      token: 'mock-ebay-token-persist',
+      isSandbox: false,
+    });
+    vi.spyOn(EbayService, 'getInventoryItemsWithStatus').mockResolvedValue({
+      hadError: true,
+      items: [],
+    });
+
+    const res = await request(app)
+      .post('/api/v1/sync/import-to-canonical')
+      .set('Authorization', `Bearer ${authToken}`)
+      .send({ channelConnectionId: ebayConnection._id.toString() });
+
+    expect(res.status).toBe(200);
+    expect((await ChannelProduct.findById(activeCp._id).lean())?.status).toBe(ChannelProductStatus.ACTIVE);
+    expect((await ProductMapping.findById(activeMap._id).lean())?.status).toBe(MappingStatus.MAPPED);
   });
 });
 
