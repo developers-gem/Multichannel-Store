@@ -940,7 +940,7 @@ export class EbayService {
       endedListingId?: string;
       allowRepublishIfEnded?: boolean;
     }
-  ): Promise<{ offerId?: string; listingId?: string; status: string; error?: string }> {
+  ): Promise<{ offerId?: string; listingId?: string; status: string; error?: string; reusedExistingPublishedOffer?: boolean }> {
     const {
       marketplaceId,
       currency,
@@ -1053,7 +1053,7 @@ export class EbayService {
 
     // If already published and active on eBay, the PUT update was enough
     if (existingStatus === 'PUBLISHED' && existingListingId && (!endedListingId || existingListingId !== endedListingId)) {
-      return { offerId, listingId: existingListingId, status: 'PUBLISHED' };
+      return { offerId, listingId: existingListingId, status: 'PUBLISHED', reusedExistingPublishedOffer: true };
     }
 
     // Publish offer to make listing live on eBay
@@ -1548,8 +1548,15 @@ export class EbayService {
           errCode === '291' ||
           errCode === '1047' ||
           errCode === '17' ||
-          /not allowed to revise an ended item|auction has (?:already )?been closed|listing is not active|ended|deleted/i.test(errMsg);
-        return { success: false, isEnded, error: errMsg, errCode };
+          /not allowed to revise an ended item|auction has (?:already )?been closed|listing is not active|\bended\b|\bdeleted\b/i.test(errMsg);
+        const formattedMsg =
+          typeof quantity === 'number' &&
+          quantity === 0 &&
+          !isEnded &&
+          (/out[- ]of[- ]stock|quantity.*(?:greater than|at least|minimum|invalid|0)/i.test(errMsg) || errCode === '21919188')
+            ? `${errMsg} (Tip: Enable "Use the out-of-stock option" in eBay Seller Hub → Selling Preferences to keep listings active at 0 quantity.)`
+            : errMsg;
+        return { success: false, isEnded, error: this.decodeHtmlEntities(formattedMsg), errCode };
       }
       return { success: false, error: 'Empty or non-string Trading API response' };
     };
@@ -1571,6 +1578,93 @@ export class EbayService {
     } catch (err: any) {
       logger.warn(`[eBay Trading API] ReviseInventoryStatus network error for SKU ${sku || 'N/A'}: ${err.message}`);
       return { success: false, error: err.message };
+    }
+  }
+
+  /**
+   * Explicitly relist an ended eBay listing via Trading API RelistFixedPriceItem (with RelistItem fallback),
+   * applying updated quantity and price while preserving eBay's original title, images, category, and aspects.
+   */
+  static async relistTradingItem(
+    host: string,
+    token: string,
+    params: {
+      listingId: string;
+      sku?: string;
+      quantity?: number;
+      price?: number;
+      siteId?: string;
+      currency?: string;
+    }
+  ): Promise<{ success: boolean; listingId?: string; error?: string; errCode?: string }> {
+    const { listingId, sku, quantity, price, siteId = '3', currency } = params;
+    const trimmedListingId = String(listingId || '').trim();
+    if (!trimmedListingId || !/^\d+$/.test(trimmedListingId)) {
+      return { success: false, error: 'Missing numeric eBay ItemID to relist' };
+    }
+
+    const isSandbox = host.includes('sandbox');
+    const endpoint = isSandbox
+      ? 'https://api.sandbox.ebay.com/ws/api.dll'
+      : 'https://api.ebay.com/ws/api.dll';
+    const resolvedCurrency = currency || (siteId === '3' ? 'GBP' : (siteId === '77' ? 'EUR' : 'USD'));
+
+    const callRelist = async (callName: 'RelistFixedPriceItem' | 'RelistItem') => {
+      let itemBody = `<ItemID>${trimmedListingId}</ItemID>`;
+      if (typeof quantity === 'number' && !isNaN(quantity)) {
+        itemBody += `<Quantity>${Math.max(0, Math.floor(quantity))}</Quantity>`;
+      }
+      if (typeof price === 'number' && !isNaN(price) && price > 0) {
+        itemBody += `<StartPrice currencyID="${resolvedCurrency}">${price.toFixed(2)}</StartPrice>`;
+      }
+
+      const xmlRequest = `<?xml version="1.0" encoding="utf-8"?>
+<${callName}Request xmlns="urn:ebay:apis:eBLBaseComponents">
+  <Item>${itemBody}</Item>
+</${callName}Request>`;
+
+      const response = await axios.post(endpoint, xmlRequest, {
+        headers: {
+          'X-EBAY-API-CALL-NAME': callName,
+          'X-EBAY-API-COMPATIBILITY-LEVEL': '967',
+          'X-EBAY-API-SITEID': String(siteId || '3'),
+          'X-EBAY-API-IAF-TOKEN': token.trim(),
+          'Content-Type': 'text/xml; charset=utf-8',
+        },
+        timeout: 25000,
+      });
+
+      const xml = response.data;
+      if (typeof xml === 'string') {
+        if (xml.includes('<Ack>Success</Ack>') || xml.includes('<Ack>Warning</Ack>')) {
+          const idMatch = xml.match(/<ItemID>(\d+)<\/ItemID>/i);
+          const newListingId = idMatch ? idMatch[1].trim() : trimmedListingId;
+          return { success: true, listingId: newListingId };
+        }
+        const match = xml.match(/<LongMessage>(.*?)<\/LongMessage>/i) || xml.match(/<ShortMessage>(.*?)<\/ShortMessage>/i);
+        const errMsg = this.decodeHtmlEntities(match ? match[1] : `${callName} failed`);
+        const codeMatch = xml.match(/<ErrorCode>(.*?)<\/ErrorCode>/i);
+        const errCode = codeMatch ? codeMatch[1].trim() : '';
+        return { success: false, error: errMsg, errCode };
+      }
+      return { success: false, error: `Empty ${callName} Trading API response` };
+    };
+
+    try {
+      let res = await callRelist('RelistFixedPriceItem');
+      if (!res.success && /fixed price|auction|relistitem|item type/i.test(res.error || '')) {
+        res = await callRelist('RelistItem');
+      }
+      if (res.success && res.listingId) {
+        logger.info(`[eBay Trading API] Relisted ended item ${trimmedListingId} -> new live ItemID ${res.listingId} (SKU: ${sku || 'N/A'}, Qty: ${quantity ?? 'unchanged'}, Price: ${price ?? 'unchanged'})`);
+        return { success: true, listingId: res.listingId };
+      }
+      logger.warn(`[eBay Trading API] Failed to relist ItemID ${trimmedListingId} (SKU ${sku || 'N/A'}): ${res.error}`);
+      return { success: false, error: res.error, errCode: res.errCode };
+    } catch (err: any) {
+      const errMsg = this.formatEbayError(err);
+      logger.warn(`[eBay Trading API] Relist network error for ItemID ${trimmedListingId}: ${errMsg}`);
+      return { success: false, error: errMsg };
     }
   }
 
@@ -1650,7 +1744,7 @@ export class EbayService {
             errCode === '291' ||
             errCode === '1047' ||
             errCode === '17' ||
-            /not allowed to revise an ended item|auction has (?:already )?been closed|listing is not active|ended|deleted/i.test(errMsg);
+            /not allowed to revise an ended item|auction has (?:already )?been closed|listing is not active|\bended\b|\bdeleted\b/i.test(errMsg);
           return { success: false, isEnded, error: errMsg };
         }
         return { success: false, error: 'Empty Trading API response' };
@@ -2089,6 +2183,75 @@ export class EbayService {
   }
 
   /**
+   * Look up a currently live eBay ItemID for a SKU when its stored ItemID has ended (Error 291)
+   * because the seller relisted it on Seller Hub. Checks live Trading API ActiveList first by SKU
+   * (with unique title fallback), falling back to combined inventory/offer items. Never mutates listings.
+   */
+  static async findActiveListingForEndedSku(
+    host: string,
+    token: string,
+    params: {
+      sku?: string;
+      endedListingId?: string;
+      title?: string;
+      connectionOrMarketplace?: any;
+    }
+  ): Promise<string | null> {
+    const cleanSku = (params.sku || '').toUpperCase().trim();
+    const endedId = String(params.endedListingId || '').trim();
+    const normTitle = (params.title || '').replace(/[^a-z0-9]/gi, '').toLowerCase();
+    if (!cleanSku && !normTitle) return null;
+
+    const skuMatch = cleanSku.match(/^EBAY-(\d{9,14})$/);
+    const embeddedListingId = skuMatch ? skuMatch[1] : '';
+
+    const matchFromList = (candidates: any[]): string | null => {
+      const liveItems = candidates.filter((item) => {
+        const itemListingId = String(item.listingId || '').trim();
+        if (!itemListingId || itemListingId === endedId) return false;
+        if (item.inTradingActiveList === false) return false;
+        return Boolean(
+          item.isPublished === true ||
+          item.offerStatus === 'PUBLISHED' ||
+          !['UNPUBLISHED', 'ENDED', 'INACTIVE', 'OUT_OF_STOCK'].includes(String(item.offerStatus || '').toUpperCase())
+        );
+      });
+
+      for (const item of liveItems) {
+        const itemListingId = String(item.listingId || '').trim();
+        const itemSku = (item.sku || '').toUpperCase().trim();
+        if ((cleanSku && itemSku === cleanSku) || (embeddedListingId && itemListingId === embeddedListingId)) {
+          return itemListingId;
+        }
+      }
+
+      if (normTitle) {
+        const titleMatches = liveItems.filter(
+          (item) => (item.title || '').replace(/[^a-z0-9]/gi, '').toLowerCase() === normTitle
+        );
+        if (titleMatches.length === 1) {
+          return String(titleMatches[0].listingId).trim();
+        }
+      }
+      return null;
+    };
+
+    try {
+      const tradResult = await this.fetchActiveListingsFromTradingApiWithStatus(host, token, params.connectionOrMarketplace);
+      if (!tradResult.hadError && tradResult.items.length > 0) {
+        const hit = matchFromList(tradResult.items);
+        if (hit) return hit;
+      }
+
+      const { items } = await this.getInventoryItemsWithStatus(host, token, 100, params.connectionOrMarketplace);
+      return matchFromList(items);
+    } catch (err: any) {
+      logger.warn(`Could not lookup replacement active eBay listing for SKU ${cleanSku}: ${err.message}`);
+      return null;
+    }
+  }
+
+  /**
    * Create or update an inventory item and published offer on eBay
    */
   static async setInventoryItem(
@@ -2107,6 +2270,7 @@ export class EbayService {
       marketplaceId?: string;
       aspects?: Record<string, string[]>;
       listingId?: string;
+      endedListingId?: string;
       allowRepublishIfEnded?: boolean;
     }
   ): Promise<{ success: boolean; listingId?: string; offerId?: string; isEnded?: boolean; error?: string }> {
@@ -2116,7 +2280,7 @@ export class EbayService {
 
     try {
       const effectivePrice = Math.max(0.99, Number(productData.price || 0.99));
-      let knownEndedListingId: string | undefined;
+      let knownEndedListingId: string | undefined = productData.endedListingId;
 
       // If this item is already mapped or has an existing eBay ItemID, update stock/price directly via Trading API
       if (productData.listingId) {
@@ -2228,7 +2392,7 @@ export class EbayService {
       const merchantLocationKey = await this.ensureMerchantLocation(client, marketplaceId);
       const policies = await this.ensureListingPolicies(client, marketplaceId);
 
-      const offerResult = await this.createOrUpdateAndPublishOffer(client, sku, {
+      let offerResult = await this.createOrUpdateAndPublishOffer(client, sku, {
         marketplaceId,
         currency,
         price: effectivePrice,
@@ -2240,6 +2404,41 @@ export class EbayService {
         endedListingId: knownEndedListingId,
         allowRepublishIfEnded: productData.allowRepublishIfEnded,
       });
+
+      // If eBay REST Inventory API still had a stale PUBLISHED offer pointing to an ended ItemID, verify and replace it
+      if (
+        offerResult.status === 'PUBLISHED' &&
+        offerResult.listingId &&
+        offerResult.reusedExistingPublishedOffer &&
+        productData.allowRepublishIfEnded &&
+        (!knownEndedListingId || offerResult.listingId !== knownEndedListingId)
+      ) {
+        const verifyRes = await this.reviseTradingListing(host, token, {
+          listingId: offerResult.listingId,
+          sku,
+          quantity: productData.quantity,
+          price: effectivePrice,
+          siteId,
+        });
+        if (verifyRes.isEnded) {
+          knownEndedListingId = offerResult.listingId;
+          logger.info(
+            `[eBay Publish] Reused REST offer ${offerResult.offerId} points to ended listing ${offerResult.listingId} for SKU ${sku}; replacing offer and republishing.`
+          );
+          offerResult = await this.createOrUpdateAndPublishOffer(client, sku, {
+            marketplaceId,
+            currency,
+            price: effectivePrice,
+            quantity: productData.quantity,
+            title: cleanTitle,
+            categoryId: resolvedCategoryId,
+            policies,
+            merchantLocationKey,
+            endedListingId: knownEndedListingId,
+            allowRepublishIfEnded: true,
+          });
+        }
+      }
 
       if (offerResult.status !== 'PUBLISHED' || !offerResult.listingId) {
         const { siteId } = this.resolveMarketplace(marketplace);

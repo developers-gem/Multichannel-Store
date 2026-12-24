@@ -5,6 +5,7 @@ import app from '../services/api/src/index';
 import {
   CanonicalProduct,
   ProductVariant,
+  InventoryItem,
   ChannelConnection,
   ChannelProduct,
   ProductMapping,
@@ -18,6 +19,7 @@ import {
   MappingConfidence,
 } from '@multichannel/shared';
 import { EbayService } from '../services/api/src/services/ebay.service';
+import { SyncSchedulerService } from '../services/api/src/services/sync-scheduler.service';
 import { encryptSecret } from '../services/api/src/utils/crypto';
 
 describe('eBay Push Persistence & No Auto-Deletion Safeguards', () => {
@@ -640,6 +642,256 @@ describe('eBay Push Persistence & No Auto-Deletion Safeguards', () => {
     expect(res.status).toBe(200);
     expect((await ChannelProduct.findById(activeCp._id).lean())?.status).toBe(ChannelProductStatus.ACTIVE);
     expect((await ProductMapping.findById(activeMap._id).lean())?.status).toBe(MappingStatus.MAPPED);
+  });
+
+  it('Option B eBay self-healing: swaps to active Seller Hub ItemID by SKU, never auto-relists on normal sync or deleted items, and relists ONLY when relistIfEnded is true', async () => {
+    vi.restoreAllMocks();
+
+    const sku = '4562385';
+    const oldEndedId = '227633003950';
+    const liveSellerHubId = '227675972609';
+    const explicitRelistId = '227699991111';
+    const connIdStr = ebayConnection._id.toString();
+
+    const prodRes = await request(app)
+      .post('/api/v1/products')
+      .set('Authorization', `Bearer ${authToken}`)
+      .send({
+        title: 'Hp-laptop',
+        masterSku: sku,
+        defaultCostPrice: 149.49,
+        defaultProfit: 0,
+        defaultRetailPrice: 149.49,
+        variants: [
+          {
+            sku,
+            title: 'Default',
+            costPrice: 149.49,
+            profit: 0,
+            retailPrice: 149.49,
+            initialStock: 100,
+          },
+        ],
+      });
+    expect(prodRes.status).toBe(201);
+    const prodId = prodRes.body.data._id;
+    const varId = prodRes.body.data.variants[0]._id;
+
+    const chProd = await ChannelProduct.create({
+      organizationId,
+      channelConnectionId: ebayConnection._id,
+      channelType: ChannelType.EBAY,
+      externalProductId: oldEndedId,
+      externalListingId: oldEndedId,
+      externalVariantId: sku,
+      title: 'Hp-laptop',
+      sku,
+      price: 149.49,
+      inventoryQuantity: 100,
+      status: ChannelProductStatus.ACTIVE,
+      syncStatus: SyncStatus.SYNCED,
+    });
+    await ProductMapping.create({
+      organizationId,
+      canonicalProductId: prodId,
+      canonicalVariantId: varId,
+      channelConnectionId: ebayConnection._id,
+      channelProductId: chProd._id,
+      channelType: ChannelType.EBAY,
+      mappingConfidence: MappingConfidence.EXACT_SKU,
+      status: MappingStatus.MAPPED,
+    });
+
+    vi.spyOn(EbayService, 'getValidCredentials').mockResolvedValue({
+      host: 'api.ebay.com',
+      token: 'mock-ebay-token-persist',
+      isSandbox: false,
+    });
+
+    const relistSpy = vi.spyOn(EbayService, 'relistTradingItem').mockResolvedValue({
+      success: true,
+      listingId: explicitRelistId,
+    });
+    const setItemSpy = vi.spyOn(EbayService, 'setInventoryItem').mockResolvedValue({
+      success: true,
+      listingId: explicitRelistId,
+    });
+
+    // 1. Live replacement exists in Seller Hub ActiveList -> silently swaps old 227633003950 -> 227675972609 & syncs!
+    const updateSpy = vi
+      .spyOn(EbayService, 'updatePriceAndInventory')
+      .mockImplementation(async (_h, _t, p) => {
+        if (p.listingId === oldEndedId) {
+          return {
+            success: false,
+            listingId: oldEndedId,
+            isEnded: true,
+            error: `You are not allowed to revise an ended item "${oldEndedId}".`,
+          };
+        }
+        return { success: true, listingId: p.listingId };
+      });
+    const tradSpy = vi
+      .spyOn(EbayService, 'fetchActiveListingsFromTradingApiWithStatus')
+      .mockResolvedValue({
+        hadError: false,
+        items: [
+          {
+            sku,
+            title: 'Hp-laptop',
+            listingId: liveSellerHubId,
+            isPublished: true,
+            offerStatus: 'PUBLISHED',
+            price: 171.91,
+            quantity: 10,
+          },
+        ],
+      });
+
+    const swapRes = await request(app)
+      .post(`/api/v1/inventory/${varId}/sync-channels`)
+      .set('Authorization', `Bearer ${authToken}`)
+      .send({
+        channels: [
+          {
+            channelConnectionId: connIdStr,
+            stock: 10,
+            costPrice: 149.49,
+            profit: 0,
+            basePrice: 149.49,
+            shippingCharge: 0,
+            markupPercent: 15,
+          },
+        ],
+      });
+
+    expect(swapRes.status).toBe(200);
+    expect(swapRes.body.data.results[0]).toMatchObject({
+      status: 'SYNCED',
+      listingId: liveSellerHubId,
+      relisted: false,
+    });
+    expect(relistSpy).not.toHaveBeenCalled();
+    expect(setItemSpy).not.toHaveBeenCalled();
+    expect((await ChannelProduct.findById(chProd._id).lean())?.externalListingId).toBe(liveSellerHubId);
+
+    // 2. Truly ended on eBay (no live replacement in ActiveList):
+    //    - Normal sync MUST NOT call relistTradingItem and MUST return needsRelist: true while keeping row visible!
+    updateSpy.mockResolvedValue({
+      success: false,
+      listingId: liveSellerHubId,
+      isEnded: true,
+      error: `You are not allowed to revise an ended item "${liveSellerHubId}".`,
+    });
+    tradSpy.mockResolvedValue({ hadError: false, items: [] });
+    vi.spyOn(EbayService, 'getInventoryItemsWithStatus').mockResolvedValue({ hadError: false, items: [] });
+
+    const normalEndedRes = await request(app)
+      .post(`/api/v1/inventory/${varId}/sync-channels`)
+      .set('Authorization', `Bearer ${authToken}`)
+      .send({
+        channels: [
+          {
+            channelConnectionId: connIdStr,
+            stock: 15,
+            costPrice: 149.49,
+            profit: 0,
+            basePrice: 149.49,
+            shippingCharge: 0,
+            markupPercent: 15,
+          },
+        ],
+      });
+
+    expect(normalEndedRes.status).toBe(200);
+    expect(normalEndedRes.body.data.results[0].status).toBe('FAILED');
+    expect(normalEndedRes.body.data.results[0].needsRelist).toBe(true);
+    expect(relistSpy).not.toHaveBeenCalled();
+    expect(setItemSpy).not.toHaveBeenCalled();
+
+    // Row remains visible in Store Inventory with isEndedOnChannel: true
+    const listEndedRes = await request(app)
+      .get(`/api/v1/inventory?channelConnectionId=${connIdStr}&search=${sku}`)
+      .set('Authorization', `Bearer ${authToken}`);
+    expect(listEndedRes.status).toBe(200);
+    expect(listEndedRes.body.data).toHaveLength(1);
+    expect(listEndedRes.body.data[0].channels[0].isEndedOnChannel).toBe(true);
+    expect(listEndedRes.body.data[0].channels[0].externalListingId).toBe(liveSellerHubId);
+
+    // 3. Explicit "Relist & Sync" (`relistIfEnded: true`) calls relistTradingItem and restores ACTIVE + SYNCED!
+    const relistActionRes = await request(app)
+      .post(`/api/v1/inventory/${varId}/sync-channels`)
+      .set('Authorization', `Bearer ${authToken}`)
+      .send({
+        channels: [
+          {
+            channelConnectionId: connIdStr,
+            stock: 15,
+            costPrice: 149.49,
+            profit: 0,
+            basePrice: 149.49,
+            shippingCharge: 0,
+            markupPercent: 15,
+            relistIfEnded: true,
+          },
+        ],
+      });
+
+    expect(relistActionRes.status).toBe(200);
+    expect(relistActionRes.body.data.results[0]).toMatchObject({
+      status: 'SYNCED',
+      listingId: explicitRelistId,
+      relisted: true,
+    });
+    expect(relistSpy).toHaveBeenCalledTimes(1);
+    const cpAfterRelist = await ChannelProduct.findById(chProd._id).lean();
+    expect(cpAfterRelist?.status).toBe(ChannelProductStatus.ACTIVE);
+    expect(cpAfterRelist?.externalListingId).toBe(explicitRelistId);
+
+    // 4. Safety check: Manually deleted/unmapped items NEVER relist even with relistIfEnded: true
+    relistSpy.mockClear();
+    await ChannelProduct.findByIdAndUpdate(chProd._id, {
+      $set: {
+        status: ChannelProductStatus.ENDED,
+        'rawPayload.platformDeletedAt': new Date().toISOString(),
+      },
+    });
+    const blockedDeletedRes = await request(app)
+      .post(`/api/v1/inventory/${varId}/sync-channels`)
+      .set('Authorization', `Bearer ${authToken}`)
+      .send({
+        channels: [
+          {
+            channelConnectionId: connIdStr,
+            stock: 5,
+            costPrice: 149.49,
+            profit: 0,
+            basePrice: 149.49,
+            shippingCharge: 0,
+            markupPercent: 15,
+            relistIfEnded: true,
+          },
+        ],
+      });
+    expect(blockedDeletedRes.status).toBe(200);
+    expect(blockedDeletedRes.body.data.results[0].status).toBe('FAILED');
+    expect(relistSpy).not.toHaveBeenCalled();
+
+    // 5. Background SyncSchedulerService: never auto-relists ended items in background
+    await ChannelProduct.findByIdAndUpdate(chProd._id, {
+      $set: { status: ChannelProductStatus.ACTIVE, syncStatus: SyncStatus.SYNCED, inventoryQuantity: 99 },
+      $unset: { 'rawPayload.platformDeletedAt': 1 },
+    });
+    await InventoryItem.findOneAndUpdate(
+      { organizationId, canonicalVariantId: varId },
+      { $set: { trackedStock: 10, availableToAllocate: 10, isDataChanged: false } }
+    );
+    await ProductMapping.findOneAndUpdate(
+      { organizationId, canonicalVariantId: varId, channelConnectionId: ebayConnection._id },
+      { $set: { status: MappingStatus.MAPPED, 'lastPricingSnapshot.stock': 10 } }
+    );
+    await SyncSchedulerService.runSyncCycle();
+    expect(relistSpy).not.toHaveBeenCalled();
   });
 });
 

@@ -2612,14 +2612,22 @@ export class ProductsController {
                 $or: [{ sku: platformVariant.sku }, { externalVariantId: platformVariant.sku }],
               });
 
+              const candidateListingId =
+                existingChProd?.externalListingId ||
+                (existingChProd?.externalProductId && /^\d+$/.test(existingChProd.externalProductId)
+                  ? existingChProd.externalProductId
+                  : undefined);
               const existingListingId =
                 existingChProd &&
                 existingChProd.status !== ChannelProductStatus.ENDED &&
                 existingChProd.status !== ChannelProductStatus.ERROR
-                  ? (existingChProd.externalListingId ||
-                      (existingChProd.externalProductId && /^\d+$/.test(existingChProd.externalProductId)
-                        ? existingChProd.externalProductId
-                        : undefined))
+                  ? candidateListingId
+                  : undefined;
+              const endedListingId =
+                existingChProd &&
+                (existingChProd.status === ChannelProductStatus.ENDED ||
+                  existingChProd.status === ChannelProductStatus.ERROR)
+                  ? candidateListingId
                   : undefined;
 
               const setResult = await EbayService.setInventoryItem(host, token, platformVariant.sku, {
@@ -2632,6 +2640,7 @@ export class ProductsController {
                 category: product.category,
                 marketplaceId: conn.config?.marketplaceId || (conn.name.toLowerCase().includes('uk') || conn.name.toLowerCase().includes('gem') ? 'EBAY_GB' : undefined),
                 listingId: existingListingId,
+                endedListingId,
                 allowRepublishIfEnded: true,
               });
 

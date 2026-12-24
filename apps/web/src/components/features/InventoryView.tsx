@@ -47,7 +47,11 @@ interface ChannelDetail {
   channelPrice: number | null;
   channelStock: number | null;
   externalProductId: string | null;
+  externalListingId?: string | null;
   externalVariantId: string | null;
+  channelProductStatus?: string | null;
+  mappingStatus?: string | null;
+  isEndedOnChannel?: boolean;
   lastSyncedAt: string | null;
   storeVatEnabled?: boolean;
   storeVatRate?: number;
@@ -157,6 +161,7 @@ export function InventoryView({ channelId }: { channelId?: string }) {
     >
   >({});
   const [syncingStoreId, setSyncingStoreId] = useState<string | null>(null);
+  const [relistRequiredMap, setRelistRequiredMap] = useState<Record<string, string>>({});
 
   const getChannelBadge = (type: string) => {
     switch (type?.toUpperCase()) {
@@ -267,6 +272,27 @@ export function InventoryView({ channelId }: { channelId?: string }) {
       queryClient.invalidateQueries({ queryKey: ['dashboard-metrics'] });
       const results = data?.results || [];
       const failedResults = results.filter((r: any) => r.status === 'FAILED');
+      const relistNeeded = failedResults.filter((r: any) => r.needsRelist && r.channelConnectionId);
+
+      if (relistNeeded.length > 0) {
+        setRelistRequiredMap((prev) => {
+          const next = { ...prev };
+          for (const r of relistNeeded) {
+            next[String(r.channelConnectionId)] = r.error || 'Listing ended on eBay.';
+          }
+          return next;
+        });
+      }
+      const succeededIds = results
+        .filter((r: any) => r.status === 'SYNCED' && r.channelConnectionId)
+        .map((r: any) => String(r.channelConnectionId));
+      if (succeededIds.length > 0) {
+        setRelistRequiredMap((prev) => {
+          const next = { ...prev };
+          for (const id of succeededIds) delete next[id];
+          return next;
+        });
+      }
 
       if (failedResults.length > 0) {
         const errDetails = failedResults
@@ -275,13 +301,30 @@ export function InventoryView({ channelId }: { channelId?: string }) {
         setSyncErrorBanner(`Some channel syncs failed: ${errDetails}`);
         setSyncSuccessBanner(null);
       } else {
+        const anyRelisted = results.some((r: any) => r.relisted);
         setSyncSuccessBanner(
-          'Store stock & final price updated permanently! Platform original stock and price remain untouched.'
+          anyRelisted
+            ? 'Ended eBay listing relisted and updated with your stock & final price! Platform original stock and price remain untouched.'
+            : 'Store stock & final price updated permanently! Platform original stock and price remain untouched.'
         );
         setSyncErrorBanner(null);
       }
-      setSyncItem(null);
-      setAdjustItem(null);
+
+      if (relistNeeded.length > 0 && (adjustItem || syncItem)) {
+        const refreshedList: any[] =
+          (queryClient.getQueryData(['inventory-items', channelId || 'ALL']) as any[]) || [];
+        if (adjustItem) {
+          const updated = refreshedList.find((x) => x._id === adjustItem._id);
+          if (updated) setAdjustItem(updated);
+        }
+        if (syncItem) {
+          const updated = refreshedList.find((x) => x._id === syncItem._id);
+          if (updated) setSyncItem(updated);
+        }
+      } else {
+        setSyncItem(null);
+        setAdjustItem(null);
+      }
       setSyncingStoreId(null);
       setTimeout(() => {
         setSyncSuccessBanner(null);
@@ -406,6 +449,7 @@ export function InventoryView({ channelId }: { channelId?: string }) {
 
   // Open Adjust / Edit Modal
   const handleOpenAdjust = (item: InventoryRecord) => {
+    setRelistRequiredMap({});
     setAdjustItem(item);
     setAdjustForm({
       trackedStock: item.trackedStock ?? 0,
@@ -430,8 +474,8 @@ export function InventoryView({ channelId }: { channelId?: string }) {
     setStoreAdjustConfigs(configs);
   };
 
-  // Sync a single store from its individual card button
-  const handleSyncSingleStore = (connectionId: string) => {
+  // Sync a single store from its individual card button (supports optional explicit relistIfEnded for eBay Option B)
+  const handleSyncSingleStore = (connectionId: string, relistIfEnded = false) => {
     if (!adjustItem) return;
     const conf = storeAdjustConfigs[connectionId];
     if (!conf) return;
@@ -472,6 +516,7 @@ export function InventoryView({ channelId }: { channelId?: string }) {
             vatEnabled,
             vatRate,
             finalStorePrice: finalPrice,
+            ...(relistIfEnded ? { relistIfEnded: true } : {}),
           },
         ],
       },
@@ -555,11 +600,12 @@ export function InventoryView({ channelId }: { channelId?: string }) {
 
   // Open Channel Sync / "Data Changed Sync Again" Modal
   const handleOpenSync = (item: InventoryRecord) => {
+    setRelistRequiredMap({});
     setSyncItem(item);
   };
 
   // Synchronize a specific mapped channel using latest master catalog pricing while keeping store fee %
-  const handleSyncSingleMappedChannel = (ch: ChannelDetail) => {
+  const handleSyncSingleMappedChannel = (ch: ChannelDetail, relistIfEnded = false) => {
     if (!syncItem) return;
     setSyncingStoreId(ch.connectionId);
     const variantId = syncItem.canonicalVariantId?._id || syncItem.canonicalVariantId;
@@ -586,6 +632,7 @@ export function InventoryView({ channelId }: { channelId?: string }) {
           markupPercent: typeof ch.previousMarkupPercent === 'number' ? ch.previousMarkupPercent : badge.defaultFee,
           vatEnabled: chVatEnabled,
           vatRate: chVatRate,
+          ...(relistIfEnded ? { relistIfEnded: true } : {}),
         },
       ],
     });
@@ -1375,24 +1422,36 @@ export function InventoryView({ channelId }: { channelId?: string }) {
                               </button>
                             </div>
 
-                            <div className="mt-2 flex items-center gap-2">
+                            <div className="mt-2 flex items-center gap-2 flex-wrap">
                               <span className={`px-2 py-0.5 rounded-full text-[10px] font-bold border ${badge.bg}`}>
                                 {badge.label}
                               </span>
-                              <span className="text-[10px] text-emerald-400 flex items-center gap-1 font-medium">
-                                <span className="w-1.5 h-1.5 rounded-full bg-emerald-500 animate-pulse"></span>
-                                <span>Active</span>
-                              </span>
-                              {ch.isMapped && (
-                                <span className="inline-flex items-center gap-1 text-[10px] font-semibold text-emerald-400 bg-emerald-950/60 border border-emerald-800/60 px-2 py-0.5 rounded-md ml-auto">
-                                  <Check className="w-2.5 h-2.5" />
-                                  <span>Already Mapped</span>
+                              {ch.channelType === 'EBAY' && (ch.isEndedOnChannel || ch.channelProductStatus === 'ENDED' || relistRequiredMap[String(ch.connectionId)]) ? (
+                                <span className="inline-flex items-center gap-1 text-[10px] font-semibold text-amber-300 bg-amber-950/60 border border-amber-700/70 px-2 py-0.5 rounded-md ml-auto">
+                                  <AlertTriangle className="w-2.5 h-2.5" />
+                                  <span>Ended on eBay</span>
                                 </span>
+                              ) : (
+                                <>
+                                  <span className="text-[10px] text-emerald-400 flex items-center gap-1 font-medium">
+                                    <span className="w-1.5 h-1.5 rounded-full bg-emerald-500 animate-pulse"></span>
+                                    <span>Active</span>
+                                  </span>
+                                  {ch.isMapped && (
+                                    <span className="inline-flex items-center gap-1 text-[10px] font-semibold text-emerald-400 bg-emerald-950/60 border border-emerald-800/60 px-2 py-0.5 rounded-md ml-auto">
+                                      <Check className="w-2.5 h-2.5" />
+                                      <span>Already Mapped</span>
+                                    </span>
+                                  )}
+                                </>
                               )}
                             </div>
 
                             <div className="text-[11px] text-slate-400 font-mono mt-1.5 truncate">
                               {ch.name} &bull; {ch.channelType}
+                              {ch.channelType === 'EBAY' && (ch.externalListingId || ch.externalProductId)
+                                ? ` • eBay ID: ${ch.externalListingId || ch.externalProductId}`
+                                : ''}
                             </div>
 
                             {/* Previous Saved / Last Pushed Reference Strip */}
@@ -1749,12 +1808,36 @@ export function InventoryView({ channelId }: { channelId?: string }) {
                             </div>
                           </div>
 
-                          {/* Individual Store Sync Button */}
-                          <div className="mt-3 pt-2.5 border-t border-slate-800/80">
+                          {/* Individual Store Sync Button (+ Explicit eBay Option B Relist & Sync when ended) */}
+                          <div className="mt-3 pt-2.5 border-t border-slate-800/80 space-y-2">
+                            {ch.channelType === 'EBAY' && Number(conf.stock) === 0 && (
+                              <p className="text-[10px] text-amber-300/90 bg-amber-950/40 border border-amber-800/50 rounded-lg px-2.5 py-1.5 leading-snug">
+                                Tip: Ensure <strong>Use the out-of-stock option</strong> is ON in eBay Seller Hub so 0 stock hides rather than ends your listing.
+                              </p>
+                            )}
+                            {ch.channelType === 'EBAY' &&
+                              (ch.isEndedOnChannel ||
+                                ch.channelProductStatus === 'ENDED' ||
+                                Boolean(relistRequiredMap[String(ch.connectionId)])) && (
+                                <div className="p-2.5 rounded-xl bg-amber-950/40 border border-amber-700/60 space-y-2">
+                                  <p className="text-[10px] text-amber-200 leading-snug">
+                                    Normal Sync never auto-relists ended listings. If you want to put this listing back live on eBay with the stock &amp; price above:
+                                  </p>
+                                  <button
+                                    type="button"
+                                    disabled={syncingStoreId !== null || syncChannelsMutation.isPending}
+                                    onClick={() => handleSyncSingleStore(ch.connectionId, true)}
+                                    className="w-full py-2 px-3 rounded-xl bg-amber-600 hover:bg-amber-500 text-white text-xs font-bold transition shadow-md shadow-amber-600/20 flex items-center justify-center gap-2 cursor-pointer disabled:opacity-50"
+                                  >
+                                    <UploadCloud className="w-3.5 h-3.5" />
+                                    <span>Relist &amp; Sync {ch.name}</span>
+                                  </button>
+                                </div>
+                              )}
                             <button
                               type="button"
                               disabled={syncingStoreId !== null || syncChannelsMutation.isPending}
-                              onClick={() => handleSyncSingleStore(ch.connectionId)}
+                              onClick={() => handleSyncSingleStore(ch.connectionId, false)}
                               className="w-full py-2 px-3 rounded-xl bg-slate-800 hover:bg-brand-600 text-white text-xs font-semibold border border-slate-700 hover:border-brand-500 transition shadow-sm flex items-center justify-center gap-2 cursor-pointer disabled:opacity-50"
                             >
                               {syncingStoreId === ch.connectionId ? (
@@ -1913,7 +1996,11 @@ export function InventoryView({ channelId }: { channelId?: string }) {
                               >
                                 {ch.storeVatEnabled ? `VAT ${ch.storeVatRate || 0}%` : 'No VAT'}
                               </span>
-                              {isOutOfSync ? (
+                              {ch.channelType === 'EBAY' && (ch.isEndedOnChannel || ch.channelProductStatus === 'ENDED' || relistRequiredMap[String(ch.connectionId)]) ? (
+                                <span className="px-2 py-0.5 rounded text-[10px] font-semibold bg-amber-500/20 text-amber-300 border border-amber-500/40 flex items-center gap-1">
+                                  <span>&bull;</span> Ended on eBay
+                                </span>
+                              ) : isOutOfSync ? (
                                 <span className="px-2 py-0.5 rounded text-[10px] font-semibold bg-amber-500/20 text-amber-400 border border-amber-500/30 flex items-center gap-1">
                                   <span>&bull;</span> Data Changed
                                 </span>
@@ -1924,18 +2011,36 @@ export function InventoryView({ channelId }: { channelId?: string }) {
                               )}
                             </div>
                             <span className="text-[10px] text-slate-400 font-mono block">
+                              {ch.channelType === 'EBAY' && (ch.externalListingId || ch.externalProductId)
+                                ? `eBay ID: ${ch.externalListingId || ch.externalProductId} • `
+                                : ''}
                               {ch.lastSyncedAt
                                 ? `Last synced: ${new Date(ch.lastSyncedAt).toLocaleString()}`
                                 : 'Not yet synced to this channel'}
                             </span>
                           </div>
 
-                          <button
-                            type="button"
-                            disabled={syncChannelsMutation.isPending}
-                            onClick={() => handleSyncSingleMappedChannel(ch)}
-                            className="flex items-center justify-center gap-2 text-xs font-bold px-4 py-2 rounded-xl bg-brand-600 hover:bg-brand-500 text-white transition shadow-lg shadow-brand-600/20 cursor-pointer disabled:opacity-50 shrink-0"
-                          >
+                          <div className="flex items-center gap-2 shrink-0">
+                            {ch.channelType === 'EBAY' &&
+                              (ch.isEndedOnChannel ||
+                                ch.channelProductStatus === 'ENDED' ||
+                                Boolean(relistRequiredMap[String(ch.connectionId)])) && (
+                                <button
+                                  type="button"
+                                  disabled={syncChannelsMutation.isPending}
+                                  onClick={() => handleSyncSingleMappedChannel(ch, true)}
+                                  className="flex items-center justify-center gap-1.5 text-xs font-bold px-3.5 py-2 rounded-xl bg-amber-600 hover:bg-amber-500 text-white transition shadow-lg shadow-amber-600/20 cursor-pointer disabled:opacity-50"
+                                >
+                                  <UploadCloud className="w-3.5 h-3.5" />
+                                  <span>Relist &amp; Sync</span>
+                                </button>
+                              )}
+                            <button
+                              type="button"
+                              disabled={syncChannelsMutation.isPending}
+                              onClick={() => handleSyncSingleMappedChannel(ch, false)}
+                              className="flex items-center justify-center gap-2 text-xs font-bold px-4 py-2 rounded-xl bg-brand-600 hover:bg-brand-500 text-white transition shadow-lg shadow-brand-600/20 cursor-pointer disabled:opacity-50 shrink-0"
+                            >
                             {isChannelSyncing && syncingStoreId === ch.connectionId ? (
                               <>
                                 <RefreshCw className="w-3.5 h-3.5 animate-spin" />
@@ -1947,7 +2052,8 @@ export function InventoryView({ channelId }: { channelId?: string }) {
                                 <span>Sync with {ch.name}</span>
                               </>
                             )}
-                          </button>
+                            </button>
+                          </div>
                         </div>
                       );
                     })}

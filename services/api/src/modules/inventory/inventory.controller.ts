@@ -31,6 +31,194 @@ import { EbayService } from '../../services/ebay.service';
 import { escapeRegex } from '../../utils/channel-pricing';
 
 export class InventoryController {
+  /**
+   * Self-healing eBay inventory/price push (Option B):
+   * 1. Attempts ReviseInventoryStatus / REST update on stored listingId.
+   * 2. If eBay says Error 291 (ended), silently swaps to any already-live eBay ItemID for that SKU.
+   * 3. NEVER auto-relists ended/deleted items in background or normal sync (`relistIfEnded: false`).
+   *    ONLY when the user explicitly triggers "Relist & Sync" (`relistIfEnded: true`) and item wasn't
+   *    manually deleted/unmapped on our platform does it call RelistFixedPriceItem (with REST fallback).
+   */
+  private static async updateEbayWithEndedRecovery(params: {
+    host: string;
+    token: string;
+    conn: any;
+    mappingId: any;
+    channelProdId: any;
+    sku: string;
+    listingId?: string;
+    quantity?: number;
+    price?: number;
+    marketplaceId: string;
+    currency: string;
+    siteId: string;
+    channelProd?: any;
+    variant?: any;
+    product?: any;
+    relistIfEnded?: boolean;
+  }): Promise<{
+    success: boolean;
+    listingId?: string;
+    isEnded?: boolean;
+    needsRelist?: boolean;
+    relisted?: boolean;
+    error?: string;
+  }> {
+    const {
+      host,
+      token,
+      conn,
+      mappingId,
+      channelProdId,
+      sku,
+      listingId,
+      quantity,
+      price,
+      marketplaceId,
+      currency,
+      siteId,
+      channelProd,
+      variant,
+      product,
+      relistIfEnded = false,
+    } = params;
+
+    const firstAttempt = await EbayService.updatePriceAndInventory(host, token, {
+      sku,
+      listingId,
+      quantity,
+      price,
+      marketplaceId,
+      currency,
+      siteId,
+    });
+
+    if (firstAttempt.success) {
+      return firstAttempt;
+    }
+
+    const wasEndedLocally = channelProd?.status === ChannelProductStatus.ENDED;
+    if (!firstAttempt.isEnded && !wasEndedLocally) {
+      return firstAttempt;
+    }
+
+    // 1. Always check whether this SKU is ALREADY live on eBay Seller Hub under a newer ItemID
+    const replacementListingId =
+      typeof EbayService.findActiveListingForEndedSku === 'function'
+        ? await EbayService.findActiveListingForEndedSku(host, token, {
+            sku,
+            endedListingId: listingId,
+            title: channelProd?.title || product?.title,
+            connectionOrMarketplace: conn,
+          })
+        : null;
+
+    if (replacementListingId) {
+      const retryAttempt = await EbayService.updatePriceAndInventory(host, token, {
+        sku,
+        listingId: replacementListingId,
+        quantity,
+        price,
+        marketplaceId,
+        currency,
+        siteId,
+      });
+      if (retryAttempt.success) {
+        return {
+          ...retryAttempt,
+          listingId: replacementListingId,
+        };
+      }
+    }
+
+    // Never auto-relist items manually deleted or unmapped by the merchant
+    const wasManuallyRemoved = Boolean(
+      channelProd?.rawPayload?.platformDeletedAt ||
+      channelProd?.rawPayload?.unmappedAt
+    );
+
+    // 2. Option B: ONLY relist an ended listing when explicitly triggered via "Relist & Sync"
+    if (relistIfEnded && !wasManuallyRemoved) {
+      let relistError = '';
+      if (listingId && /^\d+$/.test(String(listingId).trim()) && typeof EbayService.relistTradingItem === 'function') {
+        const relistRes = await EbayService.relistTradingItem(host, token, {
+          listingId: String(listingId).trim(),
+          sku,
+          quantity,
+          price,
+          siteId,
+          currency,
+        });
+        if (relistRes.success && relistRes.listingId) {
+          return {
+            success: true,
+            listingId: relistRes.listingId,
+            relisted: true,
+          };
+        }
+        relistError = relistRes.error || '';
+      }
+
+      // Fallback to REST offer republish if RelistFixedPriceItem could not relist (e.g. >90 days or REST-only item)
+      let republishError = '';
+      if (typeof EbayService.setInventoryItem === 'function' && (product || channelProd)) {
+        const images = ((product?.images && product.images.length > 0 ? product.images : channelProd?.rawPayload?.images) || [])
+          .map((img: any) => (typeof img === 'string' ? img : img?.url))
+          .filter((u: any) => typeof u === 'string' && u.startsWith('http'));
+        const repubRes = await EbayService.setInventoryItem(host, token, sku, {
+          title: product?.title || channelProd?.title || variant?.title || sku,
+          description: product?.description || channelProd?.rawPayload?.description || product?.title || channelProd?.title || sku,
+          quantity: Math.max(0, Number(quantity ?? 1)),
+          price: Math.max(0.99, Number(price ?? 0.99)),
+          images,
+          brand: product?.brand || 'Generic',
+          category: product?.category,
+          marketplaceId,
+          endedListingId: listingId,
+          allowRepublishIfEnded: true,
+        });
+        if (repubRes.success && repubRes.listingId) {
+          return {
+            success: true,
+            listingId: repubRes.listingId,
+            relisted: true,
+          };
+        }
+        republishError = repubRes.error || '';
+      }
+
+      const endedLabel = listingId ? `Listing "${listingId}"` : `SKU ${sku}`;
+      const details = [relistError, republishError, firstAttempt.error].filter(Boolean).join(' | ');
+      return {
+        success: false,
+        isEnded: true,
+        needsRelist: true,
+        error: `Could not relist ${endedLabel} (SKU ${sku}) on eBay${details ? ` (${details})` : ''}.`,
+      };
+    }
+
+    // 3. Normal sync (`relistIfEnded: false`): never push or relist deleted/ended listings automatically.
+    // Mark ChannelProduct ENDED while keeping ProductMapping visible in Store Inventory for optional 1-click "Relist & Sync".
+    if (channelProdId) {
+      await ChannelProduct.findByIdAndUpdate(channelProdId, {
+        $set: {
+          status: ChannelProductStatus.ENDED,
+          syncStatus: SyncStatus.OUT_OF_SYNC,
+        },
+      });
+    }
+    void mappingId;
+
+    const endedLabel = listingId ? `Listing "${listingId}"` : `SKU ${sku}`;
+    const reasonDetail = firstAttempt.error ? ` (${firstAttempt.error})` : '';
+    return {
+      success: false,
+      isEnded: true,
+      needsRelist: true,
+      error: `${endedLabel} (SKU ${sku}) has ended on eBay${reasonDetail} and no active replacement listing was found. Click "Relist & Sync" to relist it on eBay, or relist it in Seller Hub.`,
+    };
+  }
+
   // GET /api/v1/inventory - List stock items with comprehensive SKU, price, shipping, health status, and channel sync info
   static async list(req: Request, res: Response) {
     try {
@@ -41,11 +229,17 @@ export class InventoryController {
       const channelConnectionId = ((req.query.channelConnectionId as string) || (req.query.channelId as string) || '').trim();
 
       const query: any = { organizationId: req.tenantId };
+      const storeInventoryMappingFilter = {
+        $or: [
+          { status: MappingStatus.MAPPED },
+          { status: MappingStatus.UNMAPPED, unmappedReason: { $regex: /ended/i } },
+        ],
+      };
       if (channelConnectionId) {
         const mappedVariantIds = await ProductMapping.distinct('canonicalVariantId', {
           organizationId: req.tenantId,
           channelConnectionId,
-          status: MappingStatus.MAPPED,
+          ...storeInventoryMappingFilter,
         });
         query.canonicalVariantId = { $in: mappedVariantIds };
       }
@@ -74,18 +268,18 @@ export class InventoryController {
       // Collect variant IDs
       const variantIds = items.map((i) => i.canonicalVariantId?._id).filter(Boolean);
 
-      // Fetch all active channel mappings for these items
+      // Fetch all active channel mappings (plus eBay ended items for 1-click Relist & Sync visibility)
       const mappingsQuery: any = {
         organizationId: req.tenantId,
         canonicalVariantId: { $in: variantIds },
-        status: MappingStatus.MAPPED,
+        ...storeInventoryMappingFilter,
       };
       if (channelConnectionId) {
         mappingsQuery.channelConnectionId = channelConnectionId;
       }
       const mappings = await ProductMapping.find(mappingsQuery)
         .populate('channelConnectionId', 'name channelType status config')
-        .populate('channelProductId', 'externalProductId externalVariantId title price inventoryQuantity syncStatus lastSyncedAt rawPayload')
+        .populate('channelProductId', 'status externalProductId externalVariantId externalListingId title price inventoryQuantity syncStatus lastSyncedAt rawPayload')
         .lean();
 
       // Fetch active channel connections in this organization (Shopify, eBay, etc.)
@@ -208,7 +402,10 @@ export class InventoryController {
             storeVatEnabled,
             storeVatRate,
             isMapped: !!m,
-            syncStatus: m ? (chProd?.syncStatus || SyncStatus.SYNCED) : 'NOT_MAPPED',
+            channelProductStatus: chProd?.status || null,
+            mappingStatus: m?.status || null,
+            isEndedOnChannel: Boolean(chProd?.status === ChannelProductStatus.ENDED),
+            syncStatus: m ? (chProd?.status === ChannelProductStatus.ENDED ? 'ENDED' : (chProd?.syncStatus || SyncStatus.SYNCED)) : 'NOT_MAPPED',
             channelPrice: typeof snapshot?.finalStorePrice === 'number'
               ? snapshot.finalStorePrice
               : (chProd?.price ?? retailPrice),
@@ -216,6 +413,7 @@ export class InventoryController {
               ? snapshot.stock
               : (chProd?.inventoryQuantity ?? availableToAllocate),
             externalProductId: chProd?.externalProductId ?? null,
+            externalListingId: chProd?.externalListingId || chProd?.externalProductId || null,
             externalVariantId: chProd?.externalVariantId ?? null,
             lastSyncedAt: snapshot?.syncedAt || chProd?.lastSyncedAt || m?.updatedAt || null,
             priceModifier: m?.priceModifier ?? null,
@@ -518,7 +716,12 @@ export class InventoryController {
               const { host, token } = await EbayService.getValidCredentials(conn);
               const { marketplaceId, currency, siteId } = EbayService.resolveMarketplace(conn);
               const existingListingId = chProd.externalListingId || (chProd.externalProductId && /^\d+$/.test(chProd.externalProductId) ? chProd.externalProductId : undefined);
-              const updateResult = await EbayService.updatePriceAndInventory(host, token, {
+              const updateResult = await InventoryController.updateEbayWithEndedRecovery({
+                host,
+                token,
+                conn,
+                mappingId: m._id,
+                channelProdId: chProd._id,
                 sku: chProd.sku,
                 listingId: existingListingId,
                 quantity: m.syncInventory !== false ? resolvedStockForStore : chProd.inventoryQuantity,
@@ -526,11 +729,15 @@ export class InventoryController {
                 marketplaceId,
                 currency,
                 siteId,
+                channelProd: chProd,
+                variant,
+                relistIfEnded: false,
               });
               if (updateResult.success) {
                 propagatedSuccessCount++;
                 await ChannelProduct.findByIdAndUpdate(chProd._id, {
                   $set: {
+                    status: ChannelProductStatus.ACTIVE,
                     ...(m.syncInventory !== false ? { inventoryQuantity: resolvedStockForStore } : {}),
                     ...(m.syncPrice !== false ? { price: Math.max(0.99, finalPrice) } : {}),
                     syncStatus: SyncStatus.SYNCED,
@@ -540,6 +747,7 @@ export class InventoryController {
                 });
                 await ProductMapping.findByIdAndUpdate(m._id, {
                   $set: {
+                    status: MappingStatus.MAPPED,
                     lastPricingSnapshot: {
                       ...adjustPricingSnapshot,
                       markupPercent: adjustFeePct,
@@ -547,11 +755,17 @@ export class InventoryController {
                       finalStorePrice: m.syncPrice !== false ? Math.max(0.99, finalPrice) : chProd.price,
                     },
                   },
+                  $unset: { unmappedAt: 1, unmappedReason: 1 },
                 });
                 logger.info(`Auto-propagated inventory & price to eBay for SKU ${chProd.sku} (stock: ${resolvedStockForStore}, price: ${finalPrice})`);
               } else {
                 propagatedFailCount++;
-                await ChannelProduct.findByIdAndUpdate(chProd._id, { $set: { syncStatus: SyncStatus.OUT_OF_SYNC } });
+                await ChannelProduct.findByIdAndUpdate(chProd._id, {
+                  $set: {
+                    syncStatus: SyncStatus.OUT_OF_SYNC,
+                    ...(updateResult.isEnded ? { status: ChannelProductStatus.ENDED } : {}),
+                  },
+                });
                 logger.warn(`Auto-sync to eBay returned failure for SKU ${chProd.sku}: ${updateResult.error}`);
               }
             } catch (ebayErr: any) {
@@ -698,6 +912,7 @@ export class InventoryController {
           vatEnabled,
           vatRate,
           updateMasterCatalog,
+          relistIfEnded,
         } = ch;
         const conn = await ChannelConnection.findOne({
           _id: channelConnectionId,
@@ -709,8 +924,10 @@ export class InventoryController {
           organizationId: req.tenantId,
           canonicalVariantId: variant._id,
           channelConnectionId: conn._id,
-          status: MappingStatus.MAPPED,
-        }).select('priceModifier lastPricingSnapshot').lean();
+        })
+          .sort({ status: 1, updatedAt: -1 })
+          .select('priceModifier lastPricingSnapshot')
+          .lean();
         const priorSnapshot = existingMappingForFee?.lastPricingSnapshot;
 
         // 1. Preserve Platform Master stock & pricing:
@@ -883,8 +1100,9 @@ export class InventoryController {
             });
           }
         }
-        // EBAY SYNC (Strict stock & final price only — never push title, description, or images from Inventory)
+        // EBAY SYNC (SKU-keyed live ActiveList self-healing + Option B explicit Relist & Sync; Shopify untouched)
         else if (conn.channelType === ChannelType.EBAY) {
+          let ebayNeedsRelist = false;
           try {
             const { host, token } = await EbayService.getValidCredentials(conn);
             const { marketplaceId, currency, siteId } = EbayService.resolveMarketplace(conn);
@@ -896,24 +1114,41 @@ export class InventoryController {
               status: MappingStatus.MAPPED,
             }).populate('channelProductId');
 
-            const existingMappedEbayProd: any = mapping?.channelProductId;
-            const channelProd: any = existingMappedEbayProd && existingMappedEbayProd.status !== ChannelProductStatus.ENDED
-              ? existingMappedEbayProd
-              : null;
+            if (!mapping) {
+              mapping = await ProductMapping.findOne({
+                organizationId: req.tenantId,
+                canonicalVariantId: variant._id,
+                channelConnectionId: conn._id,
+                status: MappingStatus.UNMAPPED,
+                unmappedReason: { $regex: /ended/i },
+              }).populate('channelProductId');
+            }
 
-            if (!mapping || !channelProd) {
+            const existingMappedEbayProd: any = mapping?.channelProductId;
+            const isManuallyRemoved = Boolean(
+              existingMappedEbayProd?.rawPayload?.platformDeletedAt ||
+              existingMappedEbayProd?.rawPayload?.unmappedAt
+            );
+
+            if (!mapping || !existingMappedEbayProd || isManuallyRemoved) {
               throw new Error(
                 `Product is not mapped to ${conn.name}. Publish or map the product from Products first; Inventory only syncs stock and price.`
               );
             }
 
+            const channelProd: any = existingMappedEbayProd;
             const existingListingId = channelProd.externalListingId ||
               (channelProd.externalProductId && /^\d+$/.test(channelProd.externalProductId) ? channelProd.externalProductId : undefined) ||
               channelProd.rawPayload?.listingId;
             const targetSku = channelProd.sku || variant.sku;
 
-            // Push ONLY stock and final calculated price to eBay
-            const updateResult = await EbayService.updatePriceAndInventory(host, token, {
+            // Push ONLY stock and final price; auto-swaps to live Seller Hub ItemID for SKU, and relists ONLY if relistIfEnded is true
+            const updateResult = await InventoryController.updateEbayWithEndedRecovery({
+              host,
+              token,
+              conn,
+              mappingId: mapping._id,
+              channelProdId: channelProd._id,
               sku: targetSku,
               listingId: existingListingId,
               quantity: targetStock,
@@ -921,9 +1156,14 @@ export class InventoryController {
               marketplaceId,
               currency,
               siteId,
+              channelProd,
+              variant,
+              product: canonicalProduct,
+              relistIfEnded: Boolean(relistIfEnded),
             });
 
             if (!updateResult.success) {
+              ebayNeedsRelist = Boolean(updateResult.needsRelist);
               throw new Error(
                 updateResult.error || `Failed to update stock and price on eBay listing ${existingListingId || targetSku} for SKU ${targetSku}`
               );
@@ -935,6 +1175,7 @@ export class InventoryController {
             if (listingId && /^\d+$/.test(listingId)) {
               channelProd.externalListingId = listingId;
             }
+            channelProd.status = ChannelProductStatus.ACTIVE;
             channelProd.price = targetPrice;
             channelProd.inventoryQuantity = targetStock;
             channelProd.syncStatus = SyncStatus.SYNCED;
@@ -955,13 +1196,20 @@ export class InventoryController {
             mapping.priceModifier = { type: 'PERCENTAGE', value: currentFee };
             mapping.lastPricingSnapshot = channelSnapshot;
             mapping.updatedAt = new Date();
+            mapping.unmappedAt = undefined;
+            mapping.unmappedReason = undefined;
             await mapping.save();
+            await ProductMapping.updateOne(
+              { _id: mapping._id },
+              { $unset: { unmappedAt: 1, unmappedReason: 1 } }
+            );
 
             conn.lastSyncAt = new Date();
             await conn.save();
 
             results.push({
               channel: conn.name,
+              channelConnectionId: conn._id,
               channelType: conn.channelType,
               status: 'SYNCED',
               price: targetPrice,
@@ -969,14 +1217,19 @@ export class InventoryController {
               listingId,
               platformStock: item.trackedStock,
               platformStockUpdated,
-              note: 'Successfully pushed stock and final price to eBay',
+              relisted: Boolean(updateResult.relisted),
+              note: updateResult.relisted
+                ? 'Relisted ended eBay listing and pushed updated stock & final price'
+                : 'Successfully pushed stock and final price to eBay',
             });
           } catch (ebayErr: any) {
             logger.error(`Failed to sync variant ${variant.sku} to eBay: ${ebayErr.message}`);
             results.push({
               channel: conn.name,
+              channelConnectionId: conn._id,
               channelType: conn.channelType,
               status: 'FAILED',
+              needsRelist: ebayNeedsRelist,
               error: ebayErr.message,
             });
           }

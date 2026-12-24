@@ -214,14 +214,58 @@ export class SyncSchedulerService {
             await mapping.save();
             logger.info(`SyncScheduler: Auto-pushed updated stock (${targetQty}) & price (${targetPrc}) to eBay for SKU ${chProd.sku}`);
           } else if (setResult?.isEnded) {
-            chProd.status = ChannelProductStatus.ENDED;
-            chProd.syncStatus = SyncStatus.OUT_OF_SYNC;
-            await chProd.save();
-            mapping.status = MappingStatus.UNMAPPED;
-            mapping.unmappedAt = new Date();
-            mapping.unmappedReason = 'Listing ended on eBay';
-            await mapping.save();
-            logger.warn(`SyncScheduler: Listing ended on eBay for SKU ${chProd.sku}; marked ENDED and detached mapping.`);
+            // Live SKU recovery in background sync: ONLY swap to an already-active eBay ItemID (never relist ended/deleted listings automatically)
+            let recovered = false;
+            if (typeof EbayService.findActiveListingForEndedSku === 'function') {
+              const replacementId = await EbayService.findActiveListingForEndedSku(host, token, {
+                sku: chProd.sku,
+                endedListingId: existingListingId,
+                title: canonicalProduct?.title || chProd.title,
+                connectionOrMarketplace: conn,
+              });
+              if (replacementId) {
+                const retryRes = await EbayService.updatePriceAndInventory(host, token, {
+                  sku: chProd.sku,
+                  listingId: replacementId,
+                  quantity: targetQty,
+                  price: targetPrc,
+                  marketplaceId,
+                  currency,
+                  siteId,
+                });
+                if (retryRes?.success) {
+                  recovered = true;
+                  chProd.externalProductId = replacementId;
+                  chProd.externalListingId = replacementId;
+                  chProd.status = ChannelProductStatus.ACTIVE;
+                  chProd.syncStatus = SyncStatus.SYNCED;
+                  chProd.inventoryQuantity = targetQty;
+                  chProd.price = targetPrc;
+                  chProd.lastSyncedAt = new Date();
+                  await chProd.save();
+                  mapping.lastPricingSnapshot = {
+                    costPrice: resolved.pricing.costPrice,
+                    profit: resolved.pricing.profit,
+                    basePrice: resolved.pricing.basePrice,
+                    shippingCharge: resolved.pricing.shippingCharge,
+                    markupPercent: resolved.feePercent,
+                    vatEnabled: resolved.pricing.vatEnabled,
+                    vatRate: resolved.pricing.vatRate,
+                    finalStorePrice: targetPrc,
+                    stock: targetQty,
+                    syncedAt: new Date(),
+                  };
+                  await mapping.save();
+                  logger.info(`SyncScheduler: Auto-recovered relisted eBay ItemID (${existingListingId} -> ${replacementId}) and synced SKU ${chProd.sku}.`);
+                }
+              }
+            }
+            if (!recovered) {
+              chProd.status = ChannelProductStatus.ENDED;
+              chProd.syncStatus = SyncStatus.OUT_OF_SYNC;
+              await chProd.save();
+              logger.warn(`SyncScheduler: Listing ended on eBay for SKU ${chProd.sku}; marked ENDED (never auto-relisted in background).`);
+            }
           }
         }
       }
