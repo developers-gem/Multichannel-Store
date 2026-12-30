@@ -1,5 +1,7 @@
 # OmniChannel Commerce Hub — Multichannel Ecommerce Management Platform
 
+# currently i am working on this repository
+
 An enterprise-grade, multi-tenant **Multichannel Ecommerce Management Platform** built to unify **Shopify**, **eBay**, and **Custom REST Storefronts** under a single **Master Catalog**. It centralizes product publishing, variant mapping, real-time inventory allocation, differential CSV bulk updates, order & inventory lifecycle management, background synchronization, and Profit & Loss analytics.
 
 ---

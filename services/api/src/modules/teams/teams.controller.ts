@@ -1,15 +1,76 @@
 import { Request, Response } from 'express';
-import { Membership, User } from '../../database/models';
+import mongoose from 'mongoose';
+import { Membership, User, ChannelConnection, CanonicalProduct, Organization } from '../../database/models';
 import { UserRole, MembershipStatus } from '@multichannel/shared';
 
 export class TeamsController {
   static async list(req: Request, res: Response) {
     try {
-      const members = await Membership.find({
+      let members = await Membership.find({
         organizationId: req.tenantId,
       })
         .populate('userId', 'email firstName lastName isActive lastLoginAt')
         .lean();
+
+      if (members.length === 0 && req.tenantId && mongoose.Types.ObjectId.isValid(req.tenantId) && req.user) {
+        const userById =
+          req.user.userId && mongoose.Types.ObjectId.isValid(req.user.userId)
+            ? await User.findById(req.user.userId)
+                .select('email firstName lastName isActive lastLoginAt')
+                .lean()
+            : null;
+        const userDoc =
+          userById ||
+          (req.user.email
+            ? await User.findOne({ email: req.user.email.toLowerCase() })
+                .select('email firstName lastName isActive lastLoginAt')
+                .lean()
+            : null);
+
+        if (userDoc) {
+          const healed = await Membership.findOneAndUpdate(
+            {
+              organizationId: new mongoose.Types.ObjectId(req.tenantId),
+              userId: userDoc._id,
+            },
+            {
+              $setOnInsert: {
+                role: req.user.role || UserRole.OWNER,
+                status: MembershipStatus.ACTIVE,
+              },
+            },
+            { upsert: true, new: true }
+          ).lean();
+          if (healed) {
+            members = [{ ...healed, userId: userDoc } as any];
+          }
+        } else {
+          const hasTenantData = Boolean(
+            (await Organization.exists({ _id: req.tenantId })) ||
+            (await ChannelConnection.exists({ organizationId: req.tenantId })) ||
+            (await CanonicalProduct.exists({ organizationId: req.tenantId }))
+          );
+          if (hasTenantData && req.user.email) {
+            const label = req.user.email.split('@')[0] || 'Workspace';
+            members = [
+              {
+                _id: String(req.user.userId || req.tenantId),
+                organizationId: req.tenantId,
+                role: req.user.role || UserRole.OWNER,
+                status: MembershipStatus.ACTIVE,
+                createdAt: new Date(),
+                userId: {
+                  _id: req.user.userId,
+                  email: req.user.email,
+                  firstName: label,
+                  lastName: 'Owner',
+                  isActive: true,
+                },
+              } as any,
+            ];
+          }
+        }
+      }
 
       return res.json({
         success: true,

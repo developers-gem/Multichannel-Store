@@ -87,6 +87,7 @@ export const UpdateChannelSettingsSchema = z.object({
   name: z.string().min(1).optional(),
   vatEnabled: z.boolean().optional(),
   vatRate: z.number().min(0).max(100).optional(),
+  ebayMaxDisplayQty: z.number().int().min(0).nullable().optional(),
   config: z.record(z.any()).optional(),
   recalculatePrices: z.boolean().optional(),
 });

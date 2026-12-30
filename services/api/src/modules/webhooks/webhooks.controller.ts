@@ -10,6 +10,7 @@ import {
   ChannelProduct,
   ProductMapping,
   ProductVariant,
+  Organization,
 } from '../../database/models';
 import {
   ChannelType,
@@ -28,6 +29,7 @@ import { NotificationService } from '../../services/notification.service';
 import { ShopifyService } from '../../services/shopify.service';
 import { EbayService } from '../../services/ebay.service';
 import { EbayIngestionService } from '../../services/ebay-ingestion.service';
+import { propagateEbayStockForVariant, reconcileEbayDripFeedSale } from '../../utils/ebay-stock';
 
 export class WebhooksController {
   /**
@@ -349,6 +351,7 @@ export class WebhooksController {
       });
 
       // Line items
+      const touchedVariantIds: string[] = [];
       if (Array.isArray(payload.line_items)) {
         for (const item of payload.line_items) {
           const itemSku = item.sku?.trim();
@@ -380,6 +383,7 @@ export class WebhooksController {
                   invItem.trackedStock - invItem.reservedStock - invItem.safetyStock
                 );
                 await invItem.save();
+                touchedVariantIds.push(variant._id.toString());
 
                 await InventoryMovement.create({
                   organizationId: connection.organizationId,
@@ -409,6 +413,14 @@ export class WebhooksController {
             taxAmount: 0,
           });
         }
+      }
+
+      for (const vid of new Set(touchedVariantIds)) {
+        await propagateEbayStockForVariant({
+          organizationId: connection.organizationId,
+          canonicalVariantId: vid,
+          reason: `Shopify order ${order.orderNumber} stock reservation`,
+        });
       }
 
       logger.info(`Shopify order ${order.orderNumber} successfully processed from webhook`);
@@ -567,9 +579,9 @@ export class WebhooksController {
         }
 
         const rawPrice = data.price?.value || data.price || data.SellingStatus?.CurrentPrice?.Value || 0;
-        const rawQty = data.quantity ?? data.availableQuantity ?? data.Quantity ?? 0;
+        const rawQty = data.quantity ?? data.availableQuantity ?? data.Quantity;
 
-        await EbayIngestionService.ingestItem({
+        const ingested = await EbayIngestionService.ingestItem({
           organizationId: connection.organizationId,
           connection,
           ebayItem: {
@@ -579,11 +591,40 @@ export class WebhooksController {
             title: data.title || data.Title || fetchedItem?.title || sku || `eBay Item ${listingId}`,
             description: data.description || fetchedItem?.description || '',
             price: rawPrice || fetchedItem?.price || 0,
-            quantity: rawQty || fetchedItem?.quantity || 0,
+            quantity: rawQty ?? fetchedItem?.quantity ?? 0,
             raw: data,
           },
         });
         logger.info(`Successfully ingested/updated eBay item (SKU: ${sku || 'N/A'}, ItemID: ${listingId}) via webhook`);
+
+        const observedLiveQty =
+          rawQty !== undefined && rawQty !== null && !isNaN(Number(rawQty))
+            ? Number(rawQty)
+            : (typeof fetchedItem?.quantity === 'number' ? fetchedItem.quantity : undefined);
+        if (ingested?.mappingId && ingested?.canonicalVariantId && typeof observedLiveQty === 'number') {
+          const [mapDoc, cpDoc, orgDoc] = await Promise.all([
+            ProductMapping.findById(ingested.mappingId),
+            ChannelProduct.findById(ingested.channelProductId),
+            Organization.findById(connection.organizationId).select('settings').lean(),
+          ]);
+          if (mapDoc && cpDoc) {
+            const { soldDelta } = await reconcileEbayDripFeedSale({
+              organizationId: connection.organizationId,
+              mapping: mapDoc,
+              chProd: cpDoc,
+              conn: connection,
+              liveEbayQty: observedLiveQty,
+              orgSettings: (orgDoc as any)?.settings,
+            });
+            if (soldDelta > 0) {
+              await propagateEbayStockForVariant({
+                organizationId: connection.organizationId,
+                canonicalVariantId: ingested.canonicalVariantId,
+                reason: 'eBay drip-feed sale webhook auto-refill',
+              });
+            }
+          }
+        }
       } else {
         const upperTopic = topic.toUpperCase();
         if (

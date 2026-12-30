@@ -20,6 +20,7 @@ router.get('/:id', ProductsController.getById);
 router.post('/', requireRole(UserRole.MEMBER), validate(CreateProductSchema), ProductsController.create);
 router.put('/:id', requireRole(UserRole.MEMBER), ProductsController.update);
 router.post('/:id/publish', requireRole(UserRole.MEMBER), ProductsController.publish);
+router.post('/:id/link-channel', requireRole(UserRole.MEMBER), ProductsController.linkChannel);
 router.post('/:id/unmap-channel', requireRole(UserRole.MANAGER), ProductsController.unmapChannel);
 router.post('/:id/unmap-all-channels', requireRole(UserRole.MANAGER), ProductsController.unmapAllChannels);
 router.post('/:id/unmap-and-delete', requireRole(UserRole.MANAGER), ProductsController.unmapAndDelete);

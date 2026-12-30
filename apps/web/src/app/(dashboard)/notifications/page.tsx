@@ -19,6 +19,22 @@ import {
   Sparkles,
 } from 'lucide-react';
 
+const decodeHtmlText = (input?: string): string => {
+  let out = String(input || '');
+  for (let i = 0; i < 3; i++) {
+    const next = out
+      .replace(/&amp;/gi, '&')
+      .replace(/&quot;/gi, '"')
+      .replace(/&#39;|&apos;/gi, "'")
+      .replace(/&lt;/gi, '<')
+      .replace(/&gt;/gi, '>')
+      .replace(/&#(\d+);/g, (_m, dec) => String.fromCharCode(Number(dec)));
+    if (next === out) break;
+    out = next;
+  }
+  return out;
+};
+
 export default function NotificationsPage() {
   const queryClient = useQueryClient();
   const [activeTab, setActiveTab] = useState<'all' | 'channels' | 'sync' | 'inventory' | 'unread'>('all');
@@ -321,7 +337,7 @@ export default function NotificationsPage() {
                 <div className="flex items-center justify-between gap-2 flex-wrap">
                   <div className="flex items-center gap-2">
                     <h3 className={`font-semibold text-sm ${n.isRead ? 'text-slate-300' : 'text-white'}`}>
-                      {n.title}
+                      {decodeHtmlText(n.title)}
                     </h3>
 
                     {/* Channel Badge */}
@@ -349,7 +365,7 @@ export default function NotificationsPage() {
                   </span>
                 </div>
 
-                <p className="text-xs mt-1.5 text-slate-300 leading-relaxed break-words">{n.message}</p>
+                <p className="text-xs mt-1.5 text-slate-300 leading-relaxed break-words">{decodeHtmlText(n.message)}</p>
 
                 {/* Footer Action & Category Tags */}
                 <div className="mt-3 flex items-center justify-between gap-2 flex-wrap pt-2 border-t border-slate-800/60">

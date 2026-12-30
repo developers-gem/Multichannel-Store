@@ -5,6 +5,7 @@ export interface ICanonicalProductDocument extends Document {
   organizationId: mongoose.Types.ObjectId;
   title: string;
   masterSku: string;
+  displaySku?: string;
   description?: string;
   brand?: string;
   category?: string;
@@ -47,6 +48,11 @@ const CanonicalProductSchema = new Schema<ICanonicalProductDocument>(
       trim: true,
       uppercase: true,
       index: true,
+    },
+    displaySku: {
+      type: String,
+      trim: true,
+      uppercase: true,
     },
     description: {
       type: String,

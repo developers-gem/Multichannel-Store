@@ -49,6 +49,7 @@ export default function ChannelsPage() {
   const [editVatEnabled, setEditVatEnabled] = useState(false);
   const [editVatRate, setEditVatRate] = useState<number>(20);
   const [recalculateOnVatSave, setRecalculateOnVatSave] = useState(true);
+  const [editEbayMaxDisplayQty, setEditEbayMaxDisplayQty] = useState<string>('');
 
 
   const [isVerifyingEbayCode, setIsVerifyingEbayCode] = useState(false);
@@ -184,16 +185,19 @@ export default function ChannelsPage() {
       vatEnabled,
       vatRate,
       recalculatePrices,
+      ebayMaxDisplayQty,
     }: {
       id: string;
       vatEnabled: boolean;
       vatRate: number;
       recalculatePrices: boolean;
+      ebayMaxDisplayQty?: number | null;
     }) => {
       const res: any = await api.patch(`/channels/${id}`, {
         vatEnabled,
         vatRate: vatEnabled ? vatRate : 0,
         recalculatePrices,
+        ...(ebayMaxDisplayQty !== undefined ? { ebayMaxDisplayQty } : {}),
       });
       return res.data;
     },
@@ -694,8 +698,15 @@ export default function ChannelsPage() {
                           setEditVatEnabled(isEnabled);
                           setEditVatRate(currentRate > 0 ? currentRate : 20);
                           setRecalculateOnVatSave(true);
+                          setEditEbayMaxDisplayQty(
+                            channel.channelType === ChannelType.EBAY &&
+                            typeof (channel.ebayMaxDisplayQty ?? channel.config?.ebayMaxDisplayQty) === 'number' &&
+                            (channel.ebayMaxDisplayQty ?? channel.config?.ebayMaxDisplayQty) > 0
+                              ? String(channel.ebayMaxDisplayQty ?? channel.config?.ebayMaxDisplayQty)
+                              : ''
+                          );
                         }}
-                        title="Configure automatic Store VAT for all products in this store"
+                        title="Configure automatic Store VAT & eBay stock cap for all products in this store"
                         className={`text-[10px] font-mono font-bold px-2 py-0.5 rounded-md border transition cursor-pointer flex items-center gap-1 ${
                           channel.vatEnabled || channel.config?.vatEnabled
                             ? 'bg-violet-950/70 text-violet-300 border-violet-700/70 hover:bg-violet-900/70'
@@ -709,6 +720,12 @@ export default function ChannelsPage() {
                             : 'No VAT'}
                         </span>
                       </button>
+                      {channel.channelType === ChannelType.EBAY &&
+                        Number(channel.ebayMaxDisplayQty ?? channel.config?.ebayMaxDisplayQty ?? 0) > 0 && (
+                          <span className="text-[10px] font-mono font-bold px-2 py-0.5 rounded-md bg-amber-950/60 text-amber-300 border border-amber-800/60">
+                            Drip-Feed Max: {channel.ebayMaxDisplayQty ?? channel.config?.ebayMaxDisplayQty}
+                          </span>
+                        )}
                     </div>
                   </div>
 
@@ -1554,6 +1571,52 @@ export default function ChannelsPage() {
               </div>
             </div>
 
+            {editingVatChannel.channelType === ChannelType.EBAY && (
+              <div className="p-4 rounded-xl bg-slate-950 border border-amber-900/50 space-y-2.5">
+                <div className="flex items-center justify-between gap-2">
+                  <span className="text-xs font-bold text-amber-300">
+                    eBay Max Display Qty (Selling-Limit Drip-Feed)
+                  </span>
+                  <span className="text-[11px] font-mono font-bold text-slate-300">
+                    {editEbayMaxDisplayQty && Number(editEbayMaxDisplayQty) > 0
+                      ? `Cap: ${editEbayMaxDisplayQty} units`
+                      : 'Unlimited'}
+                  </span>
+                </div>
+                <p className="text-[11px] text-slate-400 leading-snug">
+                  Display at most this many units on eBay (e.g. 1 or 2 for selling limits). When an order sells on eBay, stock automatically refills from your warehouse up to this cap. Leave blank for unlimited.
+                </p>
+                <div className="flex items-center gap-1.5">
+                  {[0, 1, 2, 5].map((capPreset) => (
+                    <button
+                      key={capPreset}
+                      type="button"
+                      onClick={() => setEditEbayMaxDisplayQty(capPreset === 0 ? '' : String(capPreset))}
+                      className={`px-2.5 py-1 rounded-lg text-[11px] font-bold border transition cursor-pointer ${
+                        (capPreset === 0 && !editEbayMaxDisplayQty) ||
+                        (capPreset > 0 && Number(editEbayMaxDisplayQty) === capPreset)
+                          ? 'bg-amber-600 border-amber-500 text-white'
+                          : 'bg-slate-800 border-slate-700 text-slate-300 hover:bg-slate-700'
+                      }`}
+                    >
+                      {capPreset === 0 ? 'Unlimited' : `${capPreset}`}
+                    </button>
+                  ))}
+                  <input
+                    type="number"
+                    min={0}
+                    placeholder="Unlimited"
+                    value={editEbayMaxDisplayQty}
+                    onChange={(e) => {
+                      const val = e.target.value;
+                      setEditEbayMaxDisplayQty(val === '' || Number(val) <= 0 ? '' : String(Math.floor(Number(val))));
+                    }}
+                    className="w-24 ml-auto px-2.5 py-1 rounded-lg bg-slate-800 border border-slate-700 text-white text-xs font-mono outline-none focus:border-amber-500"
+                  />
+                </div>
+              </div>
+            )}
+
             <label className="flex items-start gap-2.5 text-xs text-slate-300 cursor-pointer select-none">
               <input
                 type="checkbox"
@@ -1583,11 +1646,18 @@ export default function ChannelsPage() {
                       ? editingVatChannel._id?._id || editingVatChannel._id?.id
                       : editingVatChannel._id
                   );
+                  const parsedEbayCap =
+                    editingVatChannel.channelType === ChannelType.EBAY
+                      ? (editEbayMaxDisplayQty.trim() === '' || Number(editEbayMaxDisplayQty) <= 0
+                          ? null
+                          : Math.floor(Number(editEbayMaxDisplayQty)))
+                      : undefined;
                   updateVatMutation.mutate({
                     id,
                     vatEnabled: editVatEnabled,
                     vatRate: editVatEnabled ? editVatRate : 0,
                     recalculatePrices: recalculateOnVatSave,
+                    ...(parsedEbayCap !== undefined ? { ebayMaxDisplayQty: parsedEbayCap } : {}),
                   });
                 }}
                 className="bg-violet-600 hover:bg-violet-500 text-white text-xs font-bold px-4 py-2 rounded-xl shadow-lg shadow-violet-600/30 transition disabled:opacity-50 cursor-pointer flex items-center gap-1.5"

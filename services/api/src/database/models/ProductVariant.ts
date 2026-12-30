@@ -4,6 +4,7 @@ export interface IProductVariantDocument extends Document {
   organizationId: mongoose.Types.ObjectId;
   canonicalProductId: mongoose.Types.ObjectId;
   sku: string;
+  displaySku?: string;
   barcode?: string;
   title: string;
   options: {
@@ -45,6 +46,11 @@ const ProductVariantSchema = new Schema<IProductVariantDocument>(
       trim: true,
       uppercase: true,
       index: true,
+    },
+    displaySku: {
+      type: String,
+      trim: true,
+      uppercase: true,
     },
     barcode: {
       type: String,

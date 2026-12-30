@@ -66,13 +66,32 @@ interface ChannelDetail {
   previousVatEnabled?: boolean;
   previousVatRate?: number;
   previousFinalStorePrice?: number | null;
+  ebayMaxDisplayQty?: number | null;
+  storeMaxDisplayQty?: number | null;
+  ebaySafetyBuffer?: number;
+  ebaySafeMaxAvailable?: number;
+  preventOversell?: boolean;
+}
+
+interface StorePriceSummary {
+  channelConnectionId: string;
+  channelName: string;
+  channelType: string;
+  price: number;
+  priceMin: number;
+  priceMax: number;
+  listingId: string | null;
+  sku: string | null;
+  isOutOfSync: boolean;
 }
 
 interface InventoryRecord {
   _id: string;
   sku: string;
+  displaySku?: string;
   variantTitle: string;
   productTitle: string;
+  canonicalProductId?: string | null;
   brand: string;
   category: string;
   trackedStock: number;
@@ -86,6 +105,9 @@ interface InventoryRecord {
   shippingCharge: number;
   vatEnabled?: boolean;
   vatRate?: number;
+  primaryListingId?: string | null;
+  storePrice?: number | null;
+  storePrices?: StorePriceSummary[];
   status: string;
   healthStatus: 'IN_STOCK' | 'LOW_STOCK' | 'OUT_OF_STOCK';
   isLowStock: boolean;
@@ -99,6 +121,61 @@ interface InventoryRecord {
   updatedAt: string;
   lastSyncedAt?: string;
 }
+
+interface GroupedInventoryRow {
+  _id: string;
+  canonicalProductId: string;
+  title: string;
+  productTitle: string;
+  masterSku: string;
+  displaySku?: string;
+  sku: string;
+  brand: string;
+  category: string;
+  status: string;
+  totalVariants: number;
+  trackedStock: number;
+  availableToAllocate: number;
+  totalTrackedStock: number;
+  totalAvailableToAllocate: number;
+  healthStatus: 'IN_STOCK' | 'LOW_STOCK' | 'OUT_OF_STOCK';
+  isLowStock: boolean;
+  isOutOfStock: boolean;
+  isDataChanged: boolean;
+  shippingCharge: number;
+  defaultCostPrice: number;
+  defaultProfit: number;
+  retailPrice: number;
+  costPrice: number;
+  profit: number;
+  defaultPriceMin: number;
+  defaultPriceMax: number;
+  storePrice: number | null;
+  storePriceMin: number | null;
+  storePriceMax: number | null;
+  storePrices: StorePriceSummary[];
+  primaryListingId?: string | null;
+  channels: ChannelDetail[];
+  variants: InventoryRecord[];
+}
+
+const roundTo2 = (val: number): number => Math.round((Number(val) + Number.EPSILON) * 100) / 100;
+
+const decodeHtmlText = (input?: string): string => {
+  let out = String(input || '');
+  for (let i = 0; i < 3; i++) {
+    const next = out
+      .replace(/&amp;/gi, '&')
+      .replace(/&quot;/gi, '"')
+      .replace(/&#39;|&apos;/gi, "'")
+      .replace(/&lt;/gi, '<')
+      .replace(/&gt;/gi, '>')
+      .replace(/&#(\d+);/g, (_m, dec) => String.fromCharCode(Number(dec)));
+    if (next === out) break;
+    out = next;
+  }
+  return out;
+};
 
 export function InventoryView({ channelId }: { channelId?: string }) {
   const queryClient = useQueryClient();
@@ -138,6 +215,7 @@ export function InventoryView({ channelId }: { channelId?: string }) {
 
   // Channel Sync / "Data Changed Sync Again" modal state
   const [syncItem, setSyncItem] = useState<InventoryRecord | null>(null);
+  const [variationModalGroupId, setVariationModalGroupId] = useState<string | null>(null);
   const [syncSuccessBanner, setSyncSuccessBanner] = useState<string | null>(null);
   const [syncErrorBanner, setSyncErrorBanner] = useState<string | null>(null);
 
@@ -148,6 +226,7 @@ export function InventoryView({ channelId }: { channelId?: string }) {
       {
         enabled: boolean;
         stock: number;
+        maxDisplayQty?: string;
         costPrice: number;
         profit: number;
         basePrice: number;
@@ -204,12 +283,12 @@ export function InventoryView({ channelId }: { channelId?: string }) {
     }
   };
 
-  // Fetch Inventory items
+  // Fetch Grouped Inventory items (1 row per parent product; multi-variation products contain `variants[]`)
   const { data: inventoryData, isLoading: inventoryLoading } = useQuery({
     queryKey: ['inventory-items', channelId || 'ALL'],
     queryFn: async () => {
       const qs = channelId ? `&channelConnectionId=${encodeURIComponent(channelId)}` : '';
-      const res: any = await api.get(`/inventory?limit=250${qs}`);
+      const res: any = await api.get(`/inventory?grouped=true&limit=250${qs}`);
       return res.data || [];
     },
     staleTime: 0,
@@ -340,18 +419,26 @@ export function InventoryView({ channelId }: { channelId?: string }) {
     },
   });
 
-  // Filter items based on user criteria
-  const filteredItems: InventoryRecord[] = useMemo(() => {
+  // Filter grouped product rows based on user criteria
+  const filteredItems: GroupedInventoryRow[] = useMemo(() => {
     if (!inventoryData || !Array.isArray(inventoryData)) return [];
 
-    return inventoryData.filter((item: InventoryRecord) => {
-      // Search filter
+    return inventoryData.filter((item: GroupedInventoryRow) => {
+      // Search filter (matches parent title/SKU or any nested variation SKU/title)
       if (searchQuery) {
         const q = searchQuery.toLowerCase();
-        const matchesSku = item.sku?.toLowerCase().includes(q);
-        const matchesVariant = item.variantTitle?.toLowerCase().includes(q);
-        const matchesProduct = item.productTitle?.toLowerCase().includes(q);
-        if (!matchesSku && !matchesVariant && !matchesProduct) return false;
+        const matchesParent =
+          item.displaySku?.toLowerCase().includes(q) ||
+          item.sku?.toLowerCase().includes(q) ||
+          item.title?.toLowerCase().includes(q) ||
+          item.productTitle?.toLowerCase().includes(q);
+        const matchesChild = (item.variants || []).some(
+          (v) =>
+            v.displaySku?.toLowerCase().includes(q) ||
+            v.sku?.toLowerCase().includes(q) ||
+            v.variantTitle?.toLowerCase().includes(q)
+        );
+        if (!matchesParent && !matchesChild) return false;
       }
 
       // Health status filter
@@ -370,11 +457,21 @@ export function InventoryView({ channelId }: { channelId?: string }) {
     });
   }, [inventoryData, searchQuery, healthFilter, syncFilter]);
 
+  const activeVariationGroup: GroupedInventoryRow | null = useMemo(() => {
+    if (!variationModalGroupId || !Array.isArray(inventoryData)) return null;
+    return (
+      inventoryData.find(
+        (g: GroupedInventoryRow) =>
+          String(g.canonicalProductId || g._id) === String(variationModalGroupId)
+      ) || null
+    );
+  }, [inventoryData, variationModalGroupId]);
+
   // Pagination calculations
   const totalPages = Math.max(1, Math.ceil(filteredItems.length / pageSize));
   const safePage = Math.min(Math.max(currentPage, 1), totalPages);
 
-  const paginatedItems: InventoryRecord[] = useMemo(() => {
+  const paginatedItems: GroupedInventoryRow[] = useMemo(() => {
     const startIndex = (safePage - 1) * pageSize;
     return filteredItems.slice(startIndex, startIndex + pageSize);
   }, [filteredItems, safePage, pageSize]);
@@ -382,14 +479,19 @@ export function InventoryView({ channelId }: { channelId?: string }) {
   // Metric counts
   const metrics = useMemo(() => {
     if (!inventoryData || !Array.isArray(inventoryData)) {
-      return { total: 0, inStock: 0, lowStock: 0, outOfStock: 0, dataChanged: 0 };
+      return { total: 0, totalVariantSkus: 0, inStock: 0, lowStock: 0, outOfStock: 0, dataChanged: 0 };
     }
+    const totalVariantSkus = inventoryData.reduce(
+      (sum: number, g: GroupedInventoryRow) => sum + (Array.isArray(g.variants) && g.variants.length > 0 ? g.variants.length : (g.totalVariants || 1)),
+      0
+    );
     return {
       total: inventoryData.length,
-      inStock: inventoryData.filter((i: InventoryRecord) => i.healthStatus === 'IN_STOCK').length,
-      lowStock: inventoryData.filter((i: InventoryRecord) => i.healthStatus === 'LOW_STOCK').length,
-      outOfStock: inventoryData.filter((i: InventoryRecord) => i.healthStatus === 'OUT_OF_STOCK').length,
-      dataChanged: inventoryData.filter((i: InventoryRecord) => i.isDataChanged).length,
+      totalVariantSkus,
+      inStock: inventoryData.filter((i: GroupedInventoryRow) => i.healthStatus === 'IN_STOCK').length,
+      lowStock: inventoryData.filter((i: GroupedInventoryRow) => i.healthStatus === 'LOW_STOCK').length,
+      outOfStock: inventoryData.filter((i: GroupedInventoryRow) => i.healthStatus === 'OUT_OF_STOCK').length,
+      dataChanged: inventoryData.filter((i: GroupedInventoryRow) => i.isDataChanged).length,
     };
   }, [inventoryData]);
 
@@ -399,28 +501,30 @@ export function InventoryView({ channelId }: { channelId?: string }) {
     enabled: boolean
   ) => {
     const badge = getChannelBadge(ch.channelType);
-    const defaultCost = item.costPrice ?? 0;
-    const defaultBase = item.retailPrice ?? 0;
+    const defaultCost = roundTo2(item.costPrice ?? 0);
+    const defaultBase = roundTo2(item.retailPrice ?? 0);
     const defaultProfit =
       typeof item.profit === 'number'
-        ? item.profit
-        : Math.max(0, parseFloat((defaultBase - defaultCost).toFixed(2)));
-    const costPrice = typeof ch.previousCostPrice === 'number' ? ch.previousCostPrice : defaultCost;
-    const basePrice = typeof ch.previousBasePrice === 'number' ? ch.previousBasePrice : defaultBase;
+        ? roundTo2(item.profit)
+        : Math.max(0, roundTo2(defaultBase - defaultCost));
+    const costPrice = roundTo2(typeof ch.previousCostPrice === 'number' ? ch.previousCostPrice : defaultCost);
+    const basePrice = roundTo2(typeof ch.previousBasePrice === 'number' ? ch.previousBasePrice : defaultBase);
     const profit =
       typeof ch.previousProfit === 'number'
-        ? ch.previousProfit
+        ? roundTo2(ch.previousProfit)
         : (typeof ch.previousBasePrice === 'number' || typeof ch.previousCostPrice === 'number'
-          ? Math.max(0, parseFloat((basePrice - costPrice).toFixed(2)))
+          ? Math.max(0, roundTo2(basePrice - costPrice))
           : defaultProfit);
-    const shippingCharge =
+    const shippingCharge = roundTo2(
       typeof ch.previousShippingCharge === 'number'
         ? ch.previousShippingCharge
-        : (item.shippingCharge ?? 0);
-    const markupPercent =
+        : (item.shippingCharge ?? 0)
+    );
+    const markupPercent = roundTo2(
       typeof ch.previousMarkupPercent === 'number'
         ? ch.previousMarkupPercent
-        : badge.defaultFee;
+        : badge.defaultFee
+    );
     const customMarkup = [0, 5, 10, 12, 15].includes(markupPercent) ? '' : String(markupPercent);
     const vatEnabled = Boolean(ch.storeVatEnabled ?? ch.previousVatEnabled);
     const vatRate = vatEnabled
@@ -431,10 +535,15 @@ export function InventoryView({ channelId }: { channelId?: string }) {
       typeof ch.previousStock === 'number'
         ? ch.previousStock
         : (ch.channelStock !== null && ch.channelStock !== undefined ? ch.channelStock : initialStock);
+    const maxDisplayQty =
+      ch.channelType === 'EBAY' && typeof ch.ebayMaxDisplayQty === 'number' && ch.ebayMaxDisplayQty > 0
+        ? String(ch.ebayMaxDisplayQty)
+        : '';
 
     return {
       enabled,
       stock,
+      maxDisplayQty,
       costPrice,
       profit,
       basePrice,
@@ -454,9 +563,9 @@ export function InventoryView({ channelId }: { channelId?: string }) {
     setAdjustForm({
       trackedStock: item.trackedStock ?? 0,
       safetyStock: item.safetyStock ?? 0,
-      retailPrice: item.retailPrice ?? 0,
-      costPrice: item.costPrice ?? 0,
-      shippingCharge: item.shippingCharge ?? 0,
+      retailPrice: roundTo2(item.retailPrice ?? 0),
+      costPrice: roundTo2(item.costPrice ?? 0),
+      shippingCharge: roundTo2(item.shippingCharge ?? 0),
       status: item.status || 'ACTIVE',
       reason: 'Manual inventory & details update',
     });
@@ -508,6 +617,9 @@ export function InventoryView({ channelId }: { channelId?: string }) {
           {
             channelConnectionId: connectionId,
             stock: Number(conf.stock),
+            ...(conf.maxDisplayQty !== undefined
+              ? { maxDisplayQty: conf.maxDisplayQty === '' || Number(conf.maxDisplayQty) <= 0 ? null : Math.floor(Number(conf.maxDisplayQty)) }
+              : {}),
             costPrice: cost,
             profit,
             basePrice: base,
@@ -556,6 +668,9 @@ export function InventoryView({ channelId }: { channelId?: string }) {
         return {
           channelConnectionId: connectionId,
           stock: Number(conf.stock),
+          ...(conf.maxDisplayQty !== undefined
+            ? { maxDisplayQty: conf.maxDisplayQty === '' || Number(conf.maxDisplayQty) <= 0 ? null : Math.floor(Number(conf.maxDisplayQty)) }
+            : {}),
           costPrice: cost,
           profit,
           basePrice: base,
@@ -685,7 +800,7 @@ export function InventoryView({ channelId }: { channelId?: string }) {
               <span>{channelId ? 'Store Inventory & Stock Sync' : 'Inventory & Channel Sync'}</span>
             </h1>
             <span className="bg-emerald-950/80 border border-emerald-800 text-emerald-300 text-xs font-bold px-2.5 py-0.5 rounded-full font-mono">
-              {metrics.total} Tracked Variant SKUs
+              {metrics.total} Products &bull; {metrics.totalVariantSkus} Variant SKUs
             </span>
           </div>
           <p className="text-xs text-slate-400 mt-1">
@@ -757,9 +872,11 @@ export function InventoryView({ channelId }: { channelId?: string }) {
       <div className="grid grid-cols-2 sm:grid-cols-5 gap-3">
         <div className="bg-slate-900 border border-slate-800 rounded-2xl p-4 shadow-lg">
           <span className="text-[10px] text-slate-400 uppercase font-semibold tracking-wider block">
-            Total Tracked SKUs
+            Tracked Listings
           </span>
-          <div className="text-xl font-bold text-white mt-1 font-mono">{metrics.total}</div>
+          <div className="text-xl font-bold text-white mt-1 font-mono">
+            {metrics.total} <span className="text-xs text-slate-400 font-normal">({metrics.totalVariantSkus} SKUs)</span>
+          </div>
         </div>
 
         <div className="bg-slate-900 border border-slate-800 rounded-2xl p-4 shadow-lg">
@@ -873,10 +990,11 @@ export function InventoryView({ channelId }: { channelId?: string }) {
               <table className="w-full text-left text-xs font-mono">
                 <thead className="bg-slate-800/70 text-slate-300 uppercase text-[10px] font-bold border-b border-slate-800 tracking-wider">
                   <tr>
-                    <th className="py-3 px-3.5">SKU</th>
-                    <th className="py-3 px-3.5">VARIANT</th>
+                    <th className="py-3 px-3.5">SKU / Custom Label</th>
+                    <th className="py-3 px-3.5">Product &amp; Variations</th>
                     <th className="py-3 px-3.5 text-center">STOCK</th>
-                    <th className="py-3 px-3.5 text-right">PRICE</th>
+                    <th className="py-3 px-3.5 text-right">DEFAULT PRICE</th>
+                    <th className="py-3 px-3.5 text-right">STORE PRICE</th>
                     <th className="py-3 px-3.5 text-center">HEALTH STATUS</th>
                     <th className="py-3 px-3.5 text-center">SHIPPING CHARGES</th>
                     <th className="py-3 px-3.5 text-center">STATUS</th>
@@ -889,13 +1007,27 @@ export function InventoryView({ channelId }: { channelId?: string }) {
                 <tbody className="divide-y divide-slate-800/70 font-sans">
                   {inventoryLoading ? (
                     <tr>
-                      <td colSpan={10} className="py-12 text-center text-slate-500 font-mono">
+                      <td colSpan={11} className="py-12 text-center text-slate-500 font-mono">
                         <RefreshCw className="w-5 h-5 animate-spin mx-auto mb-2 text-brand-400" />
                         <span>Loading inventory matrix...</span>
                       </td>
                     </tr>
                   ) : filteredItems.length > 0 ? (
                     paginatedItems.map((item) => {
+                      const variantsList = item.variants || [];
+                      const primaryVar = variantsList[0];
+                      const variantCount = variantsList.length || item.totalVariants || 1;
+                      const isMultiVariant = variantCount > 1;
+                      const hasDefaultRange =
+                        typeof item.defaultPriceMin === 'number' &&
+                        typeof item.defaultPriceMax === 'number' &&
+                        item.defaultPriceMax > item.defaultPriceMin;
+                      const hasStoreRange =
+                        typeof item.storePriceMin === 'number' &&
+                        typeof item.storePriceMax === 'number' &&
+                        item.storePriceMax > item.storePriceMin;
+                      const storePricesList = Array.isArray(item.storePrices) ? item.storePrices : [];
+
                       return (
                         <tr
                           key={item._id}
@@ -906,21 +1038,38 @@ export function InventoryView({ channelId }: { channelId?: string }) {
                           {/* 1. SKU */}
                           <td className="py-3.5 px-3.5">
                             <span className="font-mono font-bold text-white text-xs block">
-                              {item.sku}
+                              {item.displaySku || item.sku}
                             </span>
                             <span className="text-[10px] text-slate-500 font-mono">
                               {item.brand}
                             </span>
                           </td>
 
-                          {/* 2. VARIANT */}
-                          <td className="py-3.5 px-3.5 max-w-[180px]">
-                            <div className="font-semibold text-slate-200 truncate" title={item.variantTitle}>
-                              {item.variantTitle}
+                          {/* 2. PRODUCT & VARIATIONS (Seller Hub style, no thumbnail images) */}
+                          <td className="py-3.5 px-3.5 max-w-[280px]">
+                            <div className="font-semibold text-slate-200 leading-snug" title={decodeHtmlText(item.title || item.productTitle)}>
+                              {decodeHtmlText(item.title || item.productTitle)}
                             </div>
-                            <div className="text-[11px] text-slate-400 truncate" title={item.productTitle}>
-                              {item.productTitle}
+                            <div className="mt-0.5 text-[10px] text-slate-400 font-mono flex flex-wrap items-center gap-2">
+                              {item.primaryListingId ? (
+                                <span>Buy It Now &bull; {item.primaryListingId}</span>
+                              ) : (
+                                !isMultiVariant && primaryVar?.variantTitle && primaryVar.variantTitle !== item.title && (
+                                  <span className="truncate">{decodeHtmlText(primaryVar.variantTitle)}</span>
+                                )
+                              )}
                             </div>
+                            {isMultiVariant && (
+                              <button
+                                type="button"
+                                onClick={() => setVariationModalGroupId(String(item.canonicalProductId || item._id))}
+                                className="mt-1.5 inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-pink-950/70 hover:bg-pink-900/80 text-pink-300 border border-pink-700/70 text-[10px] font-bold transition cursor-pointer"
+                                title="Click to open variations inventory and manage individual variation stock & prices"
+                              >
+                                <Layers className="w-3 h-3" />
+                                <span>[{variantCount} variations]</span>
+                              </button>
+                            )}
                           </td>
 
                           {/* 3. STOCK (Tracked, Safety Buffer, Available) */}
@@ -931,15 +1080,38 @@ export function InventoryView({ channelId }: { channelId?: string }) {
                               </span>
                               <span className="text-[10px] text-slate-400 font-mono">
                                 Avail: <strong className="text-emerald-400">{item.availableToAllocate}</strong>
-                                {item.safetyStock > 0 && ` | Safe: ${item.safetyStock}`}
                               </span>
+                              {(() => {
+                                const ebayTotal = (item.variants || []).reduce((sum, v) => {
+                                  const eCh = (v.channels || []).find(
+                                    (c) => c.isMapped && c.channelType === 'EBAY' && typeof c.channelStock === 'number'
+                                  );
+                                  return sum + (eCh ? (eCh.channelStock || 0) : 0);
+                                }, 0);
+                                const hasMappedEbay = (item.variants || []).some((v) =>
+                                  (v.channels || []).some((c) => c.isMapped && c.channelType === 'EBAY')
+                                );
+                                if (hasMappedEbay && ebayTotal !== item.trackedStock) {
+                                  return (
+                                    <span
+                                      className="text-[10px] text-amber-300 font-mono mt-0.5"
+                                      title="Live quantity synced on eBay store after reserve/cap"
+                                    >
+                                      eBay: <strong>{ebayTotal}</strong>
+                                    </span>
+                                  );
+                                }
+                                return null;
+                              })()}
                             </div>
                           </td>
 
-                          {/* 4. PRICE (Retail, Cost, Profit & VAT) */}
+                          {/* 4. DEFAULT PRICE */}
                           <td className="py-3.5 px-3.5 text-right font-mono">
                             <div className="font-bold text-white text-xs">
-                              {format(item.retailPrice)}
+                              {hasDefaultRange
+                                ? `${format(item.defaultPriceMin)} – ${format(item.defaultPriceMax)}`
+                                : format(item.retailPrice)}
                             </div>
                             <div className="text-[10px] text-slate-400">
                               {item.costPrice > 0 && `Cost: ${format(item.costPrice)}`}
@@ -969,6 +1141,45 @@ export function InventoryView({ channelId }: { channelId?: string }) {
                                 );
                               })()}
                             </div>
+                          </td>
+
+                          {/* 5. STORE PRICE (Comparison right next to Default Price) */}
+                          <td className="py-3.5 px-3.5 text-right font-mono">
+                            {storePricesList.length > 0 && typeof item.storePriceMin === 'number' ? (
+                              <div className="flex flex-col items-end gap-0.5">
+                                <span className="text-xs font-extrabold text-emerald-400">
+                                  {hasStoreRange
+                                    ? `${format(item.storePriceMin)} – ${format(item.storePriceMax)}`
+                                    : format(item.storePriceMin)}
+                                </span>
+                                <div className="flex flex-wrap justify-end gap-1">
+                                  {storePricesList.map((sp) => (
+                                    <span
+                                      key={sp.channelConnectionId}
+                                      className={`inline-flex items-center gap-1 px-1.5 py-0.5 rounded text-[9px] font-bold border ${
+                                        sp.isOutOfSync
+                                          ? 'bg-amber-950/70 text-amber-300 border-amber-700/70'
+                                          : sp.channelType === 'SHOPIFY'
+                                            ? 'bg-emerald-950/70 text-emerald-300 border-emerald-800/60'
+                                            : 'bg-sky-950/70 text-sky-300 border-sky-800/60'
+                                      }`}
+                                      title={`${sp.channelName}: ${
+                                        sp.priceMax > sp.priceMin
+                                          ? `${format(sp.priceMin)} – ${format(sp.priceMax)}`
+                                          : format(sp.price)
+                                      }`}
+                                    >
+                                      <span>{sp.channelType === 'EBAY' ? 'eBay' : sp.channelType === 'SHOPIFY' ? 'Shopify' : sp.channelName}</span>
+                                      {sp.isOutOfSync && <span>&bull; Out of Sync</span>}
+                                    </span>
+                                  ))}
+                                </div>
+                              </div>
+                            ) : (
+                              <span className="text-[10px] text-slate-500 bg-slate-950/70 border border-slate-800 px-2 py-0.5 rounded">
+                                Not Listed
+                              </span>
+                            )}
                           </td>
 
                           {/* 5. HEALTH STATUS */}
@@ -1023,9 +1234,15 @@ export function InventoryView({ channelId }: { channelId?: string }) {
                           <td className="py-3.5 px-3.5 text-center">
                             <button
                               type="button"
-                              onClick={() => handleOpenSync(item)}
+                              onClick={() => {
+                                if (isMultiVariant) {
+                                  setVariationModalGroupId(String(item.canonicalProductId || item._id));
+                                } else if (primaryVar) {
+                                  handleOpenSync(primaryVar);
+                                }
+                              }}
                               className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-xl bg-slate-800 hover:bg-slate-700 text-slate-200 text-xs font-semibold border border-slate-700 transition cursor-pointer"
-                              title="Inspect channel synchronization & mappings"
+                              title={isMultiVariant ? 'Open variations to sync channels per variation' : 'Inspect channel synchronization & mappings'}
                             >
                               <Globe className="w-3.5 h-3.5 text-brand-400" />
                               <span>Channels</span>
@@ -1041,12 +1258,18 @@ export function InventoryView({ channelId }: { channelId?: string }) {
                           <td className="py-3.5 px-3.5 text-center">
                             <button
                               type="button"
-                              onClick={() => handleOpenAdjust(item)}
+                              onClick={() => {
+                                if (isMultiVariant) {
+                                  setVariationModalGroupId(String(item.canonicalProductId || item._id));
+                                } else if (primaryVar) {
+                                  handleOpenAdjust(primaryVar);
+                                }
+                              }}
                               className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-slate-800 hover:bg-slate-700 text-slate-200 text-xs font-semibold border border-slate-700 transition cursor-pointer"
-                              title="Edit stock, price, shipping charges, status, and log movement"
+                              title={isMultiVariant ? 'Open variations popup to adjust & sync each variation' : 'Edit stock, price, shipping charges, status, and log movement'}
                             >
                               <Edit3 className="w-3.5 h-3.5 text-brand-400" />
-                              <span>Adjust</span>
+                              <span>{isMultiVariant ? 'Variations' : 'Adjust'}</span>
                             </button>
                           </td>
 
@@ -1055,7 +1278,13 @@ export function InventoryView({ channelId }: { channelId?: string }) {
                             {item.isDataChanged ? (
                               <button
                                 type="button"
-                                onClick={() => handleOpenSync(item)}
+                                onClick={() => {
+                                  if (isMultiVariant) {
+                                    setVariationModalGroupId(String(item.canonicalProductId || item._id));
+                                  } else if (primaryVar) {
+                                    handleOpenSync(primaryVar);
+                                  }
+                                }}
                                 className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-gradient-to-r from-amber-600 to-orange-600 hover:from-amber-500 hover:to-orange-500 text-white text-xs font-bold shadow-md shadow-amber-600/30 transition cursor-pointer animate-in fade-in"
                                 title="Data of this row has been updated! Click to sync again with connected channels"
                               >
@@ -1074,7 +1303,7 @@ export function InventoryView({ channelId }: { channelId?: string }) {
                     })
                   ) : (
                     <tr>
-                      <td colSpan={10} className="py-12 text-center text-slate-500">
+                      <td colSpan={11} className="py-12 text-center text-slate-500">
                         No inventory records matched your filters.
                       </td>
                     </tr>
@@ -1247,7 +1476,7 @@ export function InventoryView({ channelId }: { channelId?: string }) {
 
       {/* ADJUST INVENTORY & PRICING MODAL (Multi-Store Cards matching Screenshot 2) */}
       {adjustItem && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/80 backdrop-blur-sm p-4">
+        <div className="fixed inset-0 z-[60] flex items-center justify-center bg-black/80 backdrop-blur-sm p-4">
           <div className="bg-slate-900 border border-slate-700 rounded-2xl max-w-4xl w-full p-6 shadow-2xl space-y-4 animate-in fade-in zoom-in-95 duration-150 max-h-[92vh] flex flex-col">
             {/* Header */}
             <div className="flex items-center justify-between border-b border-slate-800 pb-3 shrink-0">
@@ -1258,7 +1487,7 @@ export function InventoryView({ channelId }: { channelId?: string }) {
                 <div>
                   <h3 className="text-base font-bold text-white">Adjust Store Inventory &amp; Pricing</h3>
                   <p className="text-xs text-slate-400 mt-0.5 font-mono">
-                    SKU: <strong className="text-brand-300">{adjustItem.sku}</strong> &bull; {adjustItem.variantTitle} {adjustItem.productTitle !== adjustItem.variantTitle ? `(${adjustItem.productTitle})` : ''}
+                    SKU: <strong className="text-brand-300">{adjustItem.displaySku || adjustItem.sku}</strong> &bull; {decodeHtmlText(adjustItem.variantTitle)} {adjustItem.productTitle !== adjustItem.variantTitle ? `(${decodeHtmlText(adjustItem.productTitle)})` : ''}
                   </p>
                 </div>
               </div>
@@ -1359,7 +1588,7 @@ export function InventoryView({ channelId }: { channelId?: string }) {
                 }
 
                 return (
-                  <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+                  <div className={`grid grid-cols-1 ${channelsToRender.length > 1 ? 'md:grid-cols-2' : ''} gap-4`}>
                     {channelsToRender.map((ch) => {
                       const badge = getChannelBadge(ch.channelType);
                       const conf =
@@ -1546,6 +1775,51 @@ export function InventoryView({ channelId }: { channelId?: string }) {
                                 <p className="text-[10px] text-slate-400 mt-1 flex items-center gap-1 font-mono">
                                   <span>&bull;</span> Platform original stock ({adjustItem.availableToAllocate}) &amp; price stay untouched &mdash; only stock &amp; final price sync to {ch.name}.
                                 </p>
+                                {ch.channelType === 'EBAY' && (() => {
+                                  const warehouseTotal = adjustItem.trackedStock ?? 0;
+                                  const safetyBuf = ch.ebaySafetyBuffer ?? 0;
+                                  const safeMax = ch.ebaySafeMaxAvailable ?? Math.max(0, warehouseTotal - (adjustItem.reservedStock ?? 0) - safetyBuf);
+                                  const perSkuCap = conf.maxDisplayQty && Number(conf.maxDisplayQty) > 0 ? Math.floor(Number(conf.maxDisplayQty)) : null;
+                                  const effectiveCap = perSkuCap ?? (typeof ch.storeMaxDisplayQty === 'number' && ch.storeMaxDisplayQty > 0 ? ch.storeMaxDisplayQty : null);
+                                  const reqQty = Math.max(0, Math.floor(Number(conf.stock) || 0));
+                                  const oversellSafeQty = ch.preventOversell !== false ? Math.min(reqQty, safeMax) : reqQty;
+                                  const finalEbayQty = effectiveCap ? Math.min(oversellSafeQty, effectiveCap) : oversellSafeQty;
+                                  return (
+                                    <div className="mt-2 p-2.5 rounded-lg bg-slate-950/90 border border-amber-900/50 space-y-2">
+                                      <div className="flex flex-wrap items-center justify-between gap-2 text-[10px] font-mono">
+                                        <span className="text-slate-400">
+                                          Warehouse: <strong className="text-white">{warehouseTotal}</strong> &bull; Reserve: <strong className="text-amber-300">{safetyBuf}</strong> &bull; Safe Max: <strong className="text-cyan-300">{safeMax}</strong>
+                                        </span>
+                                        <span className="px-1.5 py-0.5 rounded bg-emerald-950/80 border border-emerald-700/60 text-emerald-300 font-bold">
+                                          Will Push: {finalEbayQty}
+                                        </span>
+                                      </div>
+                                      <div className="flex items-center justify-between gap-2">
+                                        <label className="text-[10px] font-semibold text-amber-300">
+                                          Per-SKU Drip-Feed Max Qty (Auto-Refill Cap):
+                                        </label>
+                                        <input
+                                          type="number"
+                                          min={0}
+                                          placeholder={ch.storeMaxDisplayQty ? `Store Cap (${ch.storeMaxDisplayQty})` : 'Unlimited'}
+                                          value={conf.maxDisplayQty ?? ''}
+                                          onChange={(e) => {
+                                            const raw = e.target.value;
+                                            const clean = raw === '' || Number(raw) <= 0 ? '' : String(Math.floor(Number(raw)));
+                                            setStoreAdjustConfigs((prev) => ({
+                                              ...prev,
+                                              [ch.connectionId]: {
+                                                ...prev[ch.connectionId],
+                                                maxDisplayQty: clean,
+                                              },
+                                            }));
+                                          }}
+                                          className="w-28 px-2 py-1 rounded bg-slate-900 border border-slate-700 text-white font-mono text-[11px] focus:border-amber-500 focus:outline-none text-right"
+                                        />
+                                      </div>
+                                    </div>
+                                  );
+                                })()}
                               </div>
 
                               {/* Cost, Profit, Base Price & Shipping Inputs */}
@@ -1558,7 +1832,7 @@ export function InventoryView({ channelId }: { channelId?: string }) {
                                     type="number"
                                     step="0.01"
                                     min={0}
-                                    value={conf.costPrice}
+                                    value={roundTo2(conf.costPrice)}
                                     onChange={(e) => {
                                       const val = Math.max(0, parseFloat(e.target.value) || 0);
                                       const synced = syncPriceAndProfit({
@@ -1589,7 +1863,7 @@ export function InventoryView({ channelId }: { channelId?: string }) {
                                     type="number"
                                     step="0.01"
                                     min={0}
-                                    value={conf.profit}
+                                    value={roundTo2(conf.profit)}
                                     onChange={(e) => {
                                       const val = Math.max(0, parseFloat(e.target.value) || 0);
                                       const synced = syncPriceAndProfit({
@@ -1620,7 +1894,7 @@ export function InventoryView({ channelId }: { channelId?: string }) {
                                     type="number"
                                     step="0.01"
                                     min={0}
-                                    value={conf.basePrice}
+                                    value={roundTo2(conf.basePrice)}
                                     onChange={(e) => {
                                       const val = Math.max(0, parseFloat(e.target.value) || 0);
                                       const synced = syncPriceAndProfit({
@@ -1652,7 +1926,7 @@ export function InventoryView({ channelId }: { channelId?: string }) {
                                     type="number"
                                     step="0.01"
                                     min={0}
-                                    value={conf.shippingCharge}
+                                    value={roundTo2(conf.shippingCharge)}
                                     onChange={(e) => {
                                       const val = parseFloat(e.target.value) || 0;
                                       setStoreAdjustConfigs((prev) => ({
@@ -1917,7 +2191,7 @@ export function InventoryView({ channelId }: { channelId?: string }) {
         const mappedChannels = (syncItem.channels || []).filter((ch) => ch.isMapped);
 
         return (
-          <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/80 backdrop-blur-sm p-4">
+          <div className="fixed inset-0 z-[60] flex items-center justify-center bg-black/80 backdrop-blur-sm p-4">
             <div className="bg-slate-900 border border-slate-700 rounded-2xl max-w-xl w-full p-6 shadow-2xl space-y-5 animate-in fade-in zoom-in-95 duration-150">
               {/* Header */}
               <div className="flex items-center justify-between border-b border-slate-800 pb-3">
@@ -1928,7 +2202,7 @@ export function InventoryView({ channelId }: { channelId?: string }) {
                   <div>
                     <h3 className="text-base font-bold text-white">Channel Synchronization</h3>
                     <p className="text-xs text-slate-400 mt-0.5 font-mono">
-                      SKU: <strong className="text-brand-300">{syncItem.sku}</strong> &bull; {syncItem.variantTitle}
+                      SKU: <strong className="text-brand-300">{syncItem.displaySku || syncItem.sku}</strong> &bull; {decodeHtmlText(syncItem.variantTitle)}
                     </p>
                   </div>
                 </div>
@@ -2104,6 +2378,141 @@ export function InventoryView({ channelId }: { channelId?: string }) {
           </div>
         );
       })()}
+
+      {/* INVENTORY VARIATIONS POPUP MODAL */}
+      {activeVariationGroup && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/80 backdrop-blur-sm p-4">
+          <div className="bg-slate-900 border border-slate-700 rounded-2xl max-w-5xl w-full p-6 shadow-2xl flex flex-col max-h-[88vh]">
+            <div className="flex items-start justify-between gap-4 border-b border-slate-800 pb-4 shrink-0">
+              <div>
+                <h3 className="text-lg font-bold text-white flex items-center gap-2">
+                  <Layers className="w-5 h-5 text-pink-400" />
+                  <span>Manage Inventory by Variation ({activeVariationGroup.variants.length})</span>
+                </h3>
+                <p className="text-xs text-slate-300 font-semibold mt-1">
+                  {decodeHtmlText(activeVariationGroup.title || activeVariationGroup.productTitle)}
+                </p>
+                <div className="flex flex-wrap items-center gap-3 text-[11px] font-mono text-slate-400 mt-1">
+                  <span>
+                    SKU: <strong className="text-brand-300">{activeVariationGroup.displaySku || activeVariationGroup.sku}</strong>
+                  </span>
+                  {activeVariationGroup.primaryListingId && (
+                    <span>
+                      Listing ID: <strong className="text-slate-200">{activeVariationGroup.primaryListingId}</strong>
+                    </span>
+                  )}
+                  <span>
+                    Combined Warehouse Stock: <strong className="text-emerald-400">{activeVariationGroup.totalTrackedStock}</strong>
+                  </span>
+                </div>
+              </div>
+              <button
+                type="button"
+                onClick={() => setVariationModalGroupId(null)}
+                className="p-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-400 hover:text-white transition cursor-pointer"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            <div className="overflow-y-auto mt-4 flex-1 border border-slate-800 rounded-xl">
+              <table className="w-full text-left text-xs">
+                <thead className="bg-slate-800/80 text-slate-300 uppercase text-[10px] font-bold sticky top-0">
+                  <tr>
+                    <th className="py-2.5 px-3">Variation</th>
+                    <th className="py-2.5 px-3">SKU</th>
+                    <th className="py-2.5 px-3 text-center">Warehouse Stock</th>
+                    <th className="py-2.5 px-3 text-right">Default Price</th>
+                    <th className="py-2.5 px-3 text-right">Store Price</th>
+                    <th className="py-2.5 px-3 text-center">Status</th>
+                    <th className="py-2.5 px-3 text-right">Actions</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-slate-800/70">
+                  {activeVariationGroup.variants.map((v) => {
+                    const vStorePrices = Array.isArray(v.storePrices) ? v.storePrices : [];
+                    return (
+                      <tr key={v._id || v.sku} className="hover:bg-slate-800/40">
+                        <td className="py-2.5 px-3 font-medium text-slate-200 max-w-[230px]">
+                          <div className="truncate" title={decodeHtmlText(v.variantTitle)}>
+                            {decodeHtmlText(v.variantTitle)}
+                          </div>
+                        </td>
+                        <td className="py-2.5 px-3 font-mono text-[11px] text-brand-300">
+                          {v.displaySku || v.sku}
+                        </td>
+                        <td className="py-2.5 px-3 text-center font-mono">
+                          <span className="font-bold text-white">{v.trackedStock}</span>
+                          <span className="block text-[10px] text-slate-400">
+                            Avail: <strong className="text-emerald-400">{v.availableToAllocate}</strong>
+                          </span>
+                        </td>
+                        <td className="py-2.5 px-3 text-right font-mono font-bold text-white">
+                          {format(v.retailPrice ?? 0)}
+                        </td>
+                        <td className="py-2.5 px-3 text-right font-mono">
+                          {vStorePrices.length > 0 ? (
+                            <div className="flex flex-col items-end gap-0.5">
+                              {vStorePrices.map((sp) => (
+                                <span key={sp.channelConnectionId} className="text-[11px] font-bold text-emerald-400">
+                                  {sp.channelType === 'EBAY' ? 'eBay' : sp.channelType === 'SHOPIFY' ? 'Shopify' : sp.channelName}:{' '}
+                                  {format(sp.price)}
+                                </span>
+                              ))}
+                            </div>
+                          ) : (
+                            <span className="text-[10px] text-slate-500">Not Listed</span>
+                          )}
+                        </td>
+                        <td className="py-2.5 px-3 text-center">
+                          {v.isDataChanged ? (
+                            <span className="px-2 py-0.5 rounded bg-amber-950/70 text-amber-300 border border-amber-800/70 text-[10px] font-bold">
+                              Needs Sync
+                            </span>
+                          ) : (
+                            <span className="px-2 py-0.5 rounded bg-emerald-950/60 text-emerald-400 border border-emerald-800/50 text-[10px] font-bold">
+                              In Sync
+                            </span>
+                          )}
+                        </td>
+                        <td className="py-2.5 px-3 text-right">
+                          <div className="inline-flex items-center gap-1.5">
+                            <button
+                              type="button"
+                              onClick={() => handleOpenSync(v)}
+                              className="px-2.5 py-1 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-200 border border-slate-700 text-[11px] font-semibold cursor-pointer"
+                            >
+                              Channels
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => handleOpenAdjust(v)}
+                              className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-brand-600/20 hover:bg-brand-600 text-brand-300 hover:text-white border border-brand-500/30 text-[11px] font-semibold cursor-pointer transition"
+                            >
+                              <Edit3 className="w-3 h-3" />
+                              <span>Adjust &amp; Sync</span>
+                            </button>
+                          </div>
+                        </td>
+                      </tr>
+                    );
+                  })}
+                </tbody>
+              </table>
+            </div>
+
+            <div className="flex justify-end pt-4 mt-4 border-t border-slate-800 shrink-0">
+              <button
+                type="button"
+                onClick={() => setVariationModalGroupId(null)}
+                className="px-4 py-2 rounded-xl bg-slate-800 hover:bg-slate-700 text-xs font-semibold text-white transition cursor-pointer"
+              >
+                Close
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
     </div>
   );
 }

@@ -86,14 +86,20 @@ export class DashboardController {
         ]),
         ProductMapping.find(
           mappingFilter,
-          { canonicalProductId: 1, canonicalVariantId: 1, channelConnectionId: 1 }
-        ).lean(),
+          { canonicalProductId: 1, canonicalVariantId: 1, channelConnectionId: 1, channelProductId: 1 }
+        )
+          .populate('channelProductId', 'status')
+          .lean(),
         ChannelConnection.find(channelConnFilter).lean(),
       ]);
 
+      const validMappings = activeMappings.filter(
+        (m: any) => !m.channelProductId || m.channelProductId.status !== ChannelProductStatus.ENDED
+      );
+
       const mappedVariantObjIds = Array.from(
         new Set(
-          activeMappings
+          validMappings
             .map((m: any) => m.canonicalVariantId?.toString())
             .filter((id: any) => id && mongoose.Types.ObjectId.isValid(id))
         )
@@ -120,7 +126,9 @@ export class DashboardController {
       ]);
 
       const totalListings = channelListingsAgg.reduce((sum, c) => sum + (c.totalListings || 0), 0);
-      const totalMapped = activeMappings.length;
+      const totalMapped = validMappings.filter(
+        (m: any) => m.channelProductId && m.channelProductId.status === ChannelProductStatus.ACTIVE
+      ).length;
 
       // Calculate distinct canonical products mapped per channel
       const mappedCanonicalIds = new Set<string>();
@@ -143,7 +151,7 @@ export class DashboardController {
       // Map to track which channels each canonical product is mapped to
       const prodToChannelMap = new Map<string, Set<string>>();
 
-      for (const m of activeMappings) {
+      for (const m of validMappings) {
         const pId = m.canonicalProductId?.toString();
         const chId = m.channelConnectionId?.toString();
         if (pId) {
@@ -240,8 +248,8 @@ export class DashboardController {
             totalVariants,
             totalMasterProducts,
             totalListings,
-            totalMapped,
-            mappingPercentage: totalListings > 0 ? Math.round((totalMapped / totalListings) * 100) : 0,
+            totalMapped: Math.min(totalListings, totalMapped),
+            mappingPercentage: totalListings > 0 ? Math.min(100, Math.round((totalMapped / totalListings) * 100)) : 0,
             shopifyProducts: shopifyProdSet.size,
             shopifyListings,
             ebayProducts: ebayProdSet.size,

@@ -84,6 +84,7 @@ export class MappingsController {
       const unmappedChQuery: any = {
         organizationId: req.tenantId,
         _id: { $nin: mappedChannelProductIds },
+        status: ChannelProductStatus.ACTIVE,
       };
       if (channelConnectionId) {
         unmappedChQuery.channelConnectionId = channelConnectionId;
@@ -725,20 +726,83 @@ export class MappingsController {
         }
       } else if (conn.channelType === ChannelType.EBAY) {
         const { host, token } = await EbayService.getValidCredentials(conn);
+        const { marketplaceId, currency, siteId } = EbayService.resolveMarketplace(conn);
         const images = (prod.images || [])
           .map((img: any) => (typeof img === 'string' ? img : img.url))
           .filter(Boolean);
 
-        const setResult = await EbayService.setInventoryItem(host, token, variant.sku, {
-          title: prod.title,
-          description: prod.description || prod.title,
-          quantity: stockQty,
-          price: Math.max(0.99, remapPrice),
-          images,
-          brand: prod.brand || 'Generic',
-          marketplaceId: conn.config?.marketplaceId || (conn.name.toLowerCase().includes('uk') ? 'EBAY_GB' : undefined),
-          allowRepublishIfEnded: true,
-        });
+        const candidateListingId =
+          chProd?.externalListingId ||
+          (chProd?.externalProductId && /^\d+$/.test(chProd.externalProductId)
+            ? chProd.externalProductId
+            : undefined);
+
+        // If this SKU/variation already belongs to a live eBay listing (e.g. multi-variation parent 227677998668),
+        // update & re-link it directly instead of publishing a duplicate standalone listing on eBay!
+        let setResult: { success: boolean; listingId?: string; offerId?: string; isEnded?: boolean; error?: string } | null = null;
+        const liveExisting = typeof EbayService.findActiveItemDetails === 'function'
+          ? await EbayService.findActiveItemDetails(host, token, {
+              listingId: candidateListingId,
+              sku: variant.sku,
+              connectionOrMarketplace: conn,
+            })
+          : null;
+
+        if (liveExisting?.listingId) {
+          const updRes = await EbayService.updatePriceAndInventory(host, token, {
+            sku: liveExisting.sku || variant.sku,
+            listingId: String(liveExisting.listingId),
+            quantity: stockQty,
+            price: Math.max(0.99, remapPrice),
+            marketplaceId,
+            currency,
+            siteId,
+          });
+          if (updRes.success) {
+            setResult = { success: true, listingId: String(liveExisting.listingId) };
+          }
+        } else if (chProd?.rawPayload?.ebayItem?.source === 'TRADING_API_VARIATION' && candidateListingId) {
+          const updRes = await EbayService.updatePriceAndInventory(host, token, {
+            sku: chProd.sku || variant.sku,
+            listingId: candidateListingId,
+            quantity: stockQty,
+            price: Math.max(0.99, remapPrice),
+            marketplaceId,
+            currency,
+            siteId,
+          });
+          if (updRes.success) {
+            setResult = { success: true, listingId: candidateListingId };
+          }
+        }
+
+        if (!setResult) {
+          const existingListingId =
+            chProd &&
+            chProd.status !== ChannelProductStatus.ENDED &&
+            chProd.status !== ChannelProductStatus.ERROR
+              ? candidateListingId
+              : undefined;
+          const endedListingId =
+            chProd &&
+            (chProd.status === ChannelProductStatus.ENDED ||
+              chProd.status === ChannelProductStatus.ERROR)
+              ? candidateListingId
+              : undefined;
+
+          setResult = await EbayService.setInventoryItem(host, token, variant.sku, {
+            title: prod.title,
+            description: prod.description || prod.title,
+            quantity: stockQty,
+            price: Math.max(0.99, remapPrice),
+            images,
+            brand: prod.brand || 'Generic',
+            marketplaceId: conn.config?.marketplaceId || (conn.name.toLowerCase().includes('uk') ? 'EBAY_GB' : undefined),
+            listingId: existingListingId,
+            endedListingId,
+            allowRepublishIfEnded: true,
+          });
+        }
 
         if (!setResult.success) {
           return res.status(502).json({

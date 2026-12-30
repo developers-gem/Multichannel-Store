@@ -18,6 +18,7 @@ import {
 import { runInTransaction } from '../../database';
 import { logger } from '../../utils/logger';
 import { escapeRegex } from '../../utils/channel-pricing';
+import { propagateEbayStockForVariant } from '../../utils/ebay-stock';
 
 export class OrdersController {
   // GET /api/v1/orders - List centralized orders with filter by channel, status, search, and date
@@ -193,6 +194,7 @@ export class OrdersController {
           sessOpts
         );
 
+        const fulfilledVariantIds: string[] = [];
         // Deduct tracked stock and release reserved stock upon fulfillment
         for (const line of lines) {
           if (line.canonicalVariantId) {
@@ -210,6 +212,7 @@ export class OrdersController {
                 invItem.trackedStock - invItem.reservedStock - invItem.safetyStock
               );
               await invItem.save(sessOpts);
+              fulfilledVariantIds.push(line.canonicalVariantId.toString());
 
               await InventoryMovement.create(
                 [
@@ -233,12 +236,20 @@ export class OrdersController {
 
         logger.info(`Order ${order.orderNumber} marked as fulfilled with tracking ${trackingNumber}`);
 
-        return { order, fulfillment };
+        return { order, fulfillment, fulfilledVariantIds };
       });
+
+      for (const vid of new Set(result.fulfilledVariantIds)) {
+        await propagateEbayStockForVariant({
+          organizationId: req.tenantId,
+          canonicalVariantId: vid,
+          reason: `Order ${result.order.orderNumber} fulfilled`,
+        });
+      }
 
       return res.json({
         success: true,
-        data: result,
+        data: { order: result.order, fulfillment: result.fulfillment },
       });
     } catch (error: any) {
       const status = error.status || 500;
@@ -339,12 +350,23 @@ export class OrdersController {
         await order.save(sessOpts);
 
         logger.info(`Order ${order.orderNumber} cancelled successfully`);
-        return order;
+        const cancelledVariantIds = lines
+          .map((l) => l.canonicalVariantId?.toString())
+          .filter((v): v is string => Boolean(v));
+        return { order, cancelledVariantIds };
       });
+
+      for (const vid of new Set(updatedOrder.cancelledVariantIds)) {
+        await propagateEbayStockForVariant({
+          organizationId: req.tenantId,
+          canonicalVariantId: vid,
+          reason: `Order ${updatedOrder.order.orderNumber} cancelled`,
+        });
+      }
 
       return res.json({
         success: true,
-        data: updatedOrder,
+        data: updatedOrder.order,
       });
     } catch (error: any) {
       const status = error.message === 'Order not found' ? 404 : error.message === 'Order is already cancelled' ? 400 : 500;

@@ -12,6 +12,7 @@ export default function RootPage() {
   useEffect(() => {
     const token = localStorage.getItem('auth_access_token');
     const lastActiveStr = localStorage.getItem('auth_last_active_at');
+    let targetPath = '/login';
 
     if (token) {
       if (lastActiveStr) {
@@ -24,10 +25,17 @@ export default function RootPage() {
       }
       // User visited within 7 days -> reset inactivity timer to restart 7-day countdown from 1
       localStorage.setItem('auth_last_active_at', Date.now().toString());
-      router.replace('/dashboard');
-    } else {
-      router.replace('/login');
+      targetPath = '/dashboard';
     }
+
+    router.replace(targetPath);
+    const fallbackTimer = window.setTimeout(() => {
+      if (window.location.pathname === '/') {
+        window.location.replace(targetPath);
+      }
+    }, 4000);
+
+    return () => window.clearTimeout(fallbackTimer);
   }, [router, logout]);
 
   return (

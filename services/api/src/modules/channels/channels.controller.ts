@@ -37,12 +37,18 @@ function serializeChannel(conn: any) {
   const idStr = conn._id.toString();
   const vatEnabled = Boolean(conn.config?.vatEnabled);
   const vatRate = vatEnabled && typeof conn.config?.vatRate === 'number' ? conn.config.vatRate : 0;
+  const rawCap = conn.config?.ebayMaxDisplayQty;
+  const ebayMaxDisplayQty =
+    conn.channelType === ChannelType.EBAY && typeof rawCap === 'number' && rawCap > 0
+      ? Math.floor(rawCap)
+      : null;
   return {
     ...redactSecrets(conn),
     _id: idStr,
     id: idStr,
     vatEnabled,
     vatRate,
+    ebayMaxDisplayQty,
   };
 }
 
@@ -104,6 +110,19 @@ export class ChannelsController {
 
       const mappedCounts = await ProductMapping.aggregate([
         { $match: { channelConnectionId: { $in: connectionIds }, status: 'MAPPED' } },
+        {
+          $lookup: {
+            from: 'channelproducts',
+            localField: 'channelProductId',
+            foreignField: '_id',
+            as: 'channelProd',
+          },
+        },
+        {
+          $match: {
+            'channelProd.status': ChannelProductStatus.ACTIVE,
+          },
+        },
         { $group: { _id: '$channelConnectionId', totalMapped: { $sum: 1 } } },
       ]);
 
@@ -118,6 +137,11 @@ export class ChannelsController {
 
         const vatEnabled = Boolean(conn.config?.vatEnabled);
         const vatRate = vatEnabled && typeof conn.config?.vatRate === 'number' ? conn.config.vatRate : 0;
+        const rawCap = conn.config?.ebayMaxDisplayQty;
+        const ebayMaxDisplayQty =
+          conn.channelType === ChannelType.EBAY && typeof rawCap === 'number' && rawCap > 0
+            ? Math.floor(rawCap)
+            : null;
 
         return {
           ...redactSecrets(conn),
@@ -125,6 +149,7 @@ export class ChannelsController {
           id: idStr,
           vatEnabled,
           vatRate,
+          ebayMaxDisplayQty,
           totalListings: listings,
           totalProducts: products,
           totalMapped: mapped,
@@ -452,7 +477,7 @@ export class ChannelsController {
         });
       }
 
-      const { name, vatEnabled: rawVatEnabled, vatRate: rawVatRate, config: extraConfig, recalculatePrices = true } = req.body;
+      const { name, vatEnabled: rawVatEnabled, vatRate: rawVatRate, ebayMaxDisplayQty: rawMaxCap, config: extraConfig, recalculatePrices = true } = req.body;
 
       if (typeof name === 'string' && name.trim()) {
         connection.name = name.trim();
@@ -474,6 +499,10 @@ export class ChannelsController {
 
       mergedConfig.vatEnabled = vatEnabled;
       mergedConfig.vatRate = vatRate;
+      if (connection.channelType === ChannelType.EBAY && rawMaxCap !== undefined) {
+        mergedConfig.ebayMaxDisplayQty =
+          rawMaxCap === null || Number(rawMaxCap) <= 0 ? null : Math.floor(Number(rawMaxCap));
+      }
       connection.config = mergedConfig;
       connection.markModified('config');
       await connection.save();

@@ -29,6 +29,7 @@ export interface IProductMappingDocument extends Document {
     value: number;
   };
   lastPricingSnapshot?: ILastPricingSnapshot;
+  ebayMaxDisplayQty?: number | null;
   status: MappingStatus;
   unmappedAt?: Date;
   unmappedReason?: string;
@@ -108,6 +109,10 @@ const ProductMappingSchema = new Schema<IProductMappingDocument>(
       finalStorePrice: { type: Number },
       stock: { type: Number },
       syncedAt: { type: Date },
+    },
+    ebayMaxDisplayQty: {
+      type: Number,
+      default: null,
     },
     status: {
       type: String,

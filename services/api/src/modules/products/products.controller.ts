@@ -9,6 +9,7 @@ import {
   ProductMapping,
   ChannelProduct,
   ChannelConnection,
+  Organization,
 } from '../../database/models';
 import {
   ProductStatus,
@@ -31,6 +32,8 @@ import { ShopifyService } from '../../services/shopify.service';
 import { EbayService } from '../../services/ebay.service';
 import { NotificationService } from '../../services/notification.service';
 import { escapeRegex, resolveMappingPricing } from '../../utils/channel-pricing';
+import { resolveEbayStockAllocation } from '../../utils/ebay-stock';
+import { summarizePricingForProduct, resolveDisplaySku, decodeHtmlEntities, formatCleanVariationTitle } from '../../utils/listing-summary';
 
 export class ProductsController {
   // GET /api/v1/products - List canonical products with pagination, search, and variant count
@@ -52,6 +55,7 @@ export class ProductsController {
         query.$or = [
           { title: { $regex: safeSearch, $options: 'i' } },
           { masterSku: { $regex: safeSearch, $options: 'i' } },
+          { displaySku: { $regex: safeSearch, $options: 'i' } },
           { brand: { $regex: safeSearch, $options: 'i' } },
           { category: { $regex: safeSearch, $options: 'i' } },
         ];
@@ -133,10 +137,18 @@ export class ProductsController {
       if (channelConnectionId) {
         mappingFilter.channelConnectionId = channelConnectionId;
       }
-      const mappings = await ProductMapping.find(mappingFilter)
-        .populate('channelProductId', 'price inventoryQuantity syncStatus lastSyncedAt rawPayload')
-        .populate('channelConnectionId', 'name channelType status config')
-        .lean();
+      const [mappings, activeConnections] = await Promise.all([
+        ProductMapping.find(mappingFilter)
+          .populate('channelProductId', 'price inventoryQuantity syncStatus lastSyncedAt rawPayload externalProductId externalListingId externalVariantId sku status')
+          .populate('channelConnectionId', 'name channelType status config')
+          .lean(),
+        ChannelConnection.find({
+          organizationId: req.tenantId,
+          status: ChannelStatus.ACTIVE,
+        })
+          .select('name channelType status config')
+          .lean(),
+      ]);
 
       const enrichedProducts = products.map((prod) => {
         const prodVariants = variants.filter(
@@ -216,20 +228,24 @@ export class ProductsController {
                   retailPrice: typeof snapshot.basePrice === 'number' ? snapshot.basePrice : baseRetail,
                 })
               : { costPrice: baseCost, profit: baseProfit, retailPrice: baseRetail };
-            const previousCostPrice = resolvedPrev.costPrice;
-            const previousProfit = resolvedPrev.profit;
-            const previousBasePrice = resolvedPrev.retailPrice;
-            const previousShippingCharge = typeof snapshot?.shippingCharge === 'number'
-              ? snapshot.shippingCharge
-              : (typeof rawPayload?.shippingCharge === 'number' ? rawPayload.shippingCharge : baseShipping);
-            const previousMarkupPercent = typeof snapshot?.markupPercent === 'number'
-              ? snapshot.markupPercent
-              : (m.priceModifier?.type === 'PERCENTAGE' && typeof m.priceModifier.value === 'number'
-                ? m.priceModifier.value
-                : (typeof rawPayload?.markupPercent === 'number' ? rawPayload.markupPercent : defaultFee));
+            const previousCostPrice = roundCurrency(resolvedPrev.costPrice);
+            const previousProfit = roundCurrency(resolvedPrev.profit);
+            const previousBasePrice = roundCurrency(resolvedPrev.retailPrice);
+            const previousShippingCharge = roundCurrency(
+              typeof snapshot?.shippingCharge === 'number'
+                ? snapshot.shippingCharge
+                : (typeof rawPayload?.shippingCharge === 'number' ? rawPayload.shippingCharge : baseShipping)
+            );
+            const previousMarkupPercent = roundCurrency(
+              typeof snapshot?.markupPercent === 'number'
+                ? snapshot.markupPercent
+                : (m.priceModifier?.type === 'PERCENTAGE' && typeof m.priceModifier.value === 'number'
+                  ? m.priceModifier.value
+                  : (typeof rawPayload?.markupPercent === 'number' ? rawPayload.markupPercent : defaultFee))
+            );
             const storeVatEnabled = Boolean(chConn?.config?.vatEnabled);
             const storeVatRate = storeVatEnabled && typeof chConn?.config?.vatRate === 'number'
-              ? chConn.config.vatRate
+              ? roundCurrency(chConn.config.vatRate)
               : 0;
             // Preserve historical VAT that was actually pushed to this store before falling back to current store setting
             const previousVatEnabled =
@@ -239,15 +255,17 @@ export class ProductsController {
                   ? rawPayload.vatEnabled
                   : (chConn ? storeVatEnabled : baseVatEnabled));
             const previousVatRate = previousVatEnabled
-              ? (typeof snapshot?.vatRate === 'number'
-                ? snapshot.vatRate
-                : (typeof rawPayload?.vatRate === 'number'
-                  ? rawPayload.vatRate
-                  : (chConn ? storeVatRate : baseVatRate)))
+              ? roundCurrency(
+                  typeof snapshot?.vatRate === 'number'
+                    ? snapshot.vatRate
+                    : (typeof rawPayload?.vatRate === 'number'
+                      ? rawPayload.vatRate
+                      : (chConn ? storeVatRate : baseVatRate))
+                )
               : 0;
             const previousFinalStorePrice = typeof snapshot?.finalStorePrice === 'number'
-              ? snapshot.finalStorePrice
-              : (typeof chProd?.price === 'number' ? chProd.price : null);
+              ? roundCurrency(snapshot.finalStorePrice)
+              : (typeof chProd?.price === 'number' ? roundCurrency(chProd.price) : null);
 
             return {
               channelConnectionId: chConn ? chConn._id : m.channelConnectionId,
@@ -257,7 +275,7 @@ export class ProductsController {
               storeVatRate: chConn ? storeVatRate : previousVatRate,
               priceModifier: m.priceModifier ?? null,
               lastPricingSnapshot: snapshot ?? null,
-              channelPrice: typeof chProd?.price === 'number' ? chProd.price : null,
+              channelPrice: typeof chProd?.price === 'number' ? roundCurrency(chProd.price) : null,
               channelStock: typeof chProd?.inventoryQuantity === 'number' ? chProd.inventoryQuantity : null,
               lastSyncedAt: snapshot?.syncedAt || chProd?.lastSyncedAt || m.updatedAt || null,
               previousStock: typeof chProd?.inventoryQuantity === 'number'
@@ -274,15 +292,67 @@ export class ProductsController {
             };
           });
 
+        const pricingSummary = summarizePricingForProduct({
+          variants: prodVariants,
+          mappings: prodMappings,
+          activeConnections,
+          channelConnectionId: channelConnectionId || undefined,
+          fallbackDefaultPrice: baseRetail,
+        });
+
+        const enrichedVariants = prodVariants.map((v: any) => {
+          const vInv = inventoryItems.find(
+            (i) => i.canonicalVariantId.toString() === v._id.toString()
+          );
+          const vMappings = prodMappings.filter(
+            (m: any) => m.canonicalVariantId?.toString() === v._id.toString()
+          );
+          const vPricing = summarizePricingForProduct({
+            variants: [v],
+            mappings: vMappings,
+            activeConnections,
+            channelConnectionId: channelConnectionId || undefined,
+            fallbackDefaultPrice: v.retailPrice ?? baseRetail,
+          });
+          return {
+            ...v,
+            title: formatCleanVariationTitle({
+              parentTitle: prod.title || '',
+              variationTitle: v.title || '',
+              sku: resolveDisplaySku(v),
+            }),
+            costPrice: roundCurrency(Number(v.costPrice) || 0),
+            profit: roundCurrency(Number(v.profit) || 0),
+            retailPrice: roundCurrency(Number(v.retailPrice) || 0),
+            shippingCharge: roundCurrency(Number(v.shippingCharge) || 0),
+            displaySku: resolveDisplaySku(v),
+            trackedStock: vInv?.trackedStock ?? 0,
+            availableToAllocate: vInv?.availableToAllocate ?? 0,
+            storePrice: vPricing.storePrice,
+            storePrices: vPricing.storePrices,
+            primaryListingId: vPricing.primaryListingId,
+            mappedCount: vMappings.filter((m: any) => m.status === MappingStatus.MAPPED).length,
+          };
+        });
+
         return {
           ...prod,
-          defaultCostPrice: baseCost,
-          defaultProfit: baseProfit,
-          defaultRetailPrice: baseRetail,
-          shippingCharge: baseShipping,
+          title: decodeHtmlEntities(prod.title || ''),
+          displaySku: resolveDisplaySku(prod),
+          primaryListingId: pricingSummary.primaryListingId,
+          defaultPriceMin: pricingSummary.defaultPriceMin,
+          defaultPriceMax: pricingSummary.defaultPriceMax,
+          storePrice: pricingSummary.storePrice,
+          storePriceMin: pricingSummary.storePriceMin,
+          storePriceMax: pricingSummary.storePriceMax,
+          storePrices: pricingSummary.storePrices,
+          defaultCostPrice: roundCurrency(baseCost),
+          defaultProfit: roundCurrency(baseProfit),
+          defaultRetailPrice: roundCurrency(baseRetail),
+          shippingCharge: roundCurrency(baseShipping),
           vatEnabled: baseVatEnabled,
           vatRate: baseVatRate,
-          variants: prodVariants,
+          variants: enrichedVariants,
           mappedCount,
           unmappedCount,
           totalStock,
@@ -1699,10 +1769,9 @@ export class ProductsController {
       const [
         totalMasterProducts,
         totalVariants,
-        activeMappings,
+        rawActiveMappings,
         storeProductCountsAgg,
         listingCountsAgg,
-        mappedCountsAgg,
       ] = await Promise.all([
         CanonicalProduct.countDocuments({ organizationId: tenantId }),
         ProductVariant.countDocuments({ organizationId: tenantId }),
@@ -1712,8 +1781,10 @@ export class ProductsController {
             channelConnectionId: { $in: activeChannelIds },
             status: MappingStatus.MAPPED,
           },
-          { canonicalProductId: 1, channelConnectionId: 1 }
-        ).lean(),
+          { canonicalProductId: 1, channelConnectionId: 1, channelProductId: 1 }
+        )
+          .populate('channelProductId', 'status')
+          .lean(),
         ChannelProduct.aggregate([
           {
             $match: {
@@ -1747,17 +1818,19 @@ export class ProductsController {
           },
           { $group: { _id: '$channelConnectionId', totalListings: { $sum: 1 } } },
         ]),
-        ProductMapping.aggregate([
-          {
-            $match: {
-              organizationId: { $in: orgFilterList },
-              channelConnectionId: { $in: channelFilterList },
-              status: MappingStatus.MAPPED,
-            },
-          },
-          { $group: { _id: '$channelConnectionId', totalMapped: { $sum: 1 } } },
-        ]),
       ]);
+
+      // Only count mappings tied to currently ACTIVE ChannelProducts so coverage never exceeds 100%
+      const activeMappings = rawActiveMappings.filter(
+        (m: any) => m.channelProductId && m.channelProductId.status === ChannelProductStatus.ACTIVE
+      );
+      const mappedCountByChannel = new Map<string, number>();
+      for (const m of activeMappings as any[]) {
+        const chIdStr = m.channelConnectionId?.toString();
+        if (chIdStr) {
+          mappedCountByChannel.set(chIdStr, (mappedCountByChannel.get(chIdStr) || 0) + 1);
+        }
+      }
 
       const channelBreakdown: Record<
         string,
@@ -1782,8 +1855,7 @@ export class ProductsController {
           storeProductCountsAgg.find((s) => s._id?.toString() === chIdStr)?.totalStoreProducts || 0;
         const listings =
           listingCountsAgg.find((l) => l._id?.toString() === chIdStr)?.totalListings || 0;
-        const mapped =
-          mappedCountsAgg.find((m) => m._id?.toString() === chIdStr)?.totalMapped || 0;
+        const mapped = Math.min(listings, mappedCountByChannel.get(chIdStr) || 0);
 
         channelBreakdown[chIdStr] = {
           channelId: chIdStr,
@@ -1794,7 +1866,7 @@ export class ProductsController {
           listingsCount: listings,
           mappedCount: mapped,
           mappedCanonicalCount: 0,
-          mappedPercentage: listings > 0 ? Math.round((mapped / listings) * 100) : 0,
+          mappedPercentage: listings > 0 ? Math.min(100, Math.round((mapped / listings) * 100)) : 0,
         };
         channelCanonicalProdsMap[chIdStr] = new Set();
       }
@@ -1874,7 +1946,7 @@ export class ProductsController {
           }
         }
 
-        const mappedPercentage = listingsCount > 0 ? Math.round((mappedCount / listingsCount) * 100) : 0;
+        const mappedPercentage = listingsCount > 0 ? Math.min(100, Math.round((mappedCount / listingsCount) * 100)) : 0;
 
         return {
           channelId: channels[0]._id.toString(),
@@ -2586,6 +2658,8 @@ export class ProductsController {
         } else if (conn.channelType === ChannelType.EBAY) {
           try {
             const { host, token } = await EbayService.getValidCredentials(conn);
+            const { marketplaceId, currency, siteId } = EbayService.resolveMarketplace(conn);
+            const orgDoc = await Organization.findById(req.tenantId).select('settings').lean();
             const createdMappings: any[] = [];
 
             for (let i = 0; i < variants.length; i++) {
@@ -2598,7 +2672,14 @@ export class ProductsController {
                 variants.length === 1
                   ? product.title
                   : `${product.title} - ${platformVariant.title}`;
-              const stock = Math.max(0, inv?.availableToAllocate ?? inv?.trackedStock ?? 0);
+              const stockAlloc = resolveEbayStockAllocation({
+                trackedStock: inv?.trackedStock ?? inv?.availableToAllocate ?? 0,
+                reservedStock: inv?.reservedStock ?? 0,
+                itemSafetyStock: inv?.safetyStock ?? 0,
+                orgSettings: orgDoc?.settings,
+                connectionConfig: conn.config,
+              });
+              const stock = stockAlloc.pushQuantity;
               const images = (product.images || [])
                 .map((img: any) => (typeof img === 'string' ? img : img.url))
                 .filter(Boolean);
@@ -2630,19 +2711,45 @@ export class ProductsController {
                   ? candidateListingId
                   : undefined;
 
-              const setResult = await EbayService.setInventoryItem(host, token, platformVariant.sku, {
-                title: variantTitle,
-                description: product.description || product.title,
-                quantity: stock,
-                price: finalPrice,
-                images,
-                brand: product.brand || 'Generic',
-                category: product.category,
-                marketplaceId: conn.config?.marketplaceId || (conn.name.toLowerCase().includes('uk') || conn.name.toLowerCase().includes('gem') ? 'EBAY_GB' : undefined),
-                listingId: existingListingId,
-                endedListingId,
-                allowRepublishIfEnded: true,
-              });
+              // If no DB ChannelProduct exists yet, check if SKU ALREADY exists live on eBay Seller Hub
+              // so we update/link it instead of publishing a duplicate standalone listing.
+              let setResult: { success: boolean; listingId?: string; offerId?: string; isEnded?: boolean; error?: string } | null = null;
+              if (!existingChProd && typeof EbayService.findActiveItemDetails === 'function') {
+                const liveSellerHubItem = await EbayService.findActiveItemDetails(host, token, {
+                  sku: platformVariant.sku,
+                  connectionOrMarketplace: conn,
+                });
+                if (liveSellerHubItem?.listingId) {
+                  const updRes = await EbayService.updatePriceAndInventory(host, token, {
+                    sku: liveSellerHubItem.sku || platformVariant.sku,
+                    listingId: String(liveSellerHubItem.listingId),
+                    quantity: stock,
+                    price: finalPrice,
+                    marketplaceId,
+                    currency,
+                    siteId,
+                  });
+                  if (updRes.success) {
+                    setResult = { success: true, listingId: String(liveSellerHubItem.listingId) };
+                  }
+                }
+              }
+
+              if (!setResult) {
+                setResult = await EbayService.setInventoryItem(host, token, platformVariant.sku, {
+                  title: variantTitle,
+                  description: product.description || product.title,
+                  quantity: stock,
+                  price: finalPrice,
+                  images,
+                  brand: product.brand || 'Generic',
+                  category: product.category,
+                  marketplaceId: conn.config?.marketplaceId || (conn.name.toLowerCase().includes('uk') || conn.name.toLowerCase().includes('gem') ? 'EBAY_GB' : undefined),
+                  listingId: existingListingId,
+                  endedListingId,
+                  allowRepublishIfEnded: true,
+                });
+              }
 
               if (!setResult.success || (!setResult.listingId && !existingListingId)) {
                 const failReason = setResult.error || `Publishing to eBay failed for SKU ${platformVariant.sku}: no confirmed ItemID returned from eBay`;
@@ -3002,6 +3109,323 @@ export class ProductsController {
       return res.status(500).json({
         success: false,
         error: { message: error?.message || 'Failed to publish product' },
+      });
+    }
+  }
+
+  // POST /api/v1/products/:id/link-channel - Link an existing live eBay listing without creating a duplicate listing
+  static async linkChannel(req: Request, res: Response) {
+    try {
+      const { id } = req.params;
+      const {
+        channelConnectionId,
+        itemIdOrSku,
+        externalListingId,
+        sku,
+        channelProductId,
+        variantId,
+        markupPercent,
+        shippingCharge,
+        profit,
+        costPrice,
+        maxDisplayQty,
+      } = req.body;
+
+      if (!mongoose.Types.ObjectId.isValid(id) || !channelConnectionId || !mongoose.Types.ObjectId.isValid(channelConnectionId)) {
+        return res.status(400).json({
+          success: false,
+          error: { message: 'Valid product ID and channelConnectionId are required' },
+        });
+      }
+
+      const product = await CanonicalProduct.findOne({ _id: id, organizationId: req.tenantId });
+      if (!product) {
+        return res.status(404).json({ success: false, error: { message: 'Product not found' } });
+      }
+
+      const conn = await ChannelConnection.findOne({ _id: channelConnectionId, organizationId: req.tenantId });
+      if (!conn || conn.channelType !== ChannelType.EBAY) {
+        return res.status(400).json({
+          success: false,
+          error: { message: 'Existing listing linking from this modal is supported for active eBay channels' },
+        });
+      }
+
+      const variants = await ProductVariant.find({ organizationId: req.tenantId, canonicalProductId: product._id });
+      const targetVariant = variantId
+        ? variants.find((v) => v._id.toString() === String(variantId))
+        : variants[0];
+      if (!targetVariant) {
+        return res.status(404).json({ success: false, error: { message: 'No variant found for this product' } });
+      }
+
+      const invItem = await InventoryItem.findOne({
+        organizationId: req.tenantId,
+        canonicalVariantId: targetVariant._id,
+      }).lean();
+      const orgDoc = await Organization.findById(req.tenantId).select('settings').lean();
+
+      const lookupInput = String(itemIdOrSku || externalListingId || sku || '').trim();
+      const upperInput = lookupInput.toUpperCase();
+      let channelProd: any = null;
+
+      if (channelProductId && mongoose.Types.ObjectId.isValid(channelProductId)) {
+        channelProd = await ChannelProduct.findOne({
+          _id: channelProductId,
+          organizationId: req.tenantId,
+          channelConnectionId: conn._id,
+        });
+      }
+
+      if (!channelProd && lookupInput) {
+        const ebSkuVariant = /^\d+$/.test(lookupInput) ? `EBAY-${lookupInput}` : undefined;
+        channelProd = await ChannelProduct.findOne({
+          organizationId: req.tenantId,
+          channelConnectionId: conn._id,
+          channelType: ChannelType.EBAY,
+          $or: [
+            { externalListingId: lookupInput },
+            { externalProductId: lookupInput },
+            { sku: upperInput },
+            { sku: lookupInput },
+            ...(ebSkuVariant ? [{ sku: ebSkuVariant }] : []),
+          ],
+        }).sort({ status: 1, updatedAt: -1 });
+      }
+
+      // Query live eBay Seller Hub (read-only) to verify/import existing listing if not found locally
+      const { host, token } = await EbayService.getValidCredentials(conn);
+      const { marketplaceId, currency, siteId } = EbayService.resolveMarketplace(conn);
+      let liveItem: any = null;
+      if (typeof EbayService.findActiveItemDetails === 'function') {
+        const queryListingId = channelProd?.externalListingId ||
+          (channelProd?.externalProductId && /^\d+$/.test(channelProd.externalProductId) ? channelProd.externalProductId : undefined) ||
+          (/^\d+$/.test(lookupInput) ? lookupInput : undefined);
+        const querySku = !queryListingId ? (lookupInput || targetVariant.sku) : undefined;
+        liveItem = await EbayService.findActiveItemDetails(host, token, {
+          listingId: queryListingId,
+          sku: querySku,
+          connectionOrMarketplace: conn,
+        });
+      }
+
+      if (!channelProd && !liveItem) {
+        return res.status(404).json({
+          success: false,
+          error: {
+            message: `No active eBay listing found matching "${lookupInput || targetVariant.sku}". Enter the exact eBay Item ID or Seller Hub SKU.`,
+          },
+        });
+      }
+
+      const resolvedListingId = String(
+        liveItem?.listingId ||
+          channelProd?.externalListingId ||
+          (channelProd?.externalProductId && /^\d+$/.test(channelProd.externalProductId) ? channelProd.externalProductId : '') ||
+          (/^\d+$/.test(lookupInput) ? lookupInput : '')
+      ).trim();
+
+      const resolvedSku = (
+        liveItem?.sku ||
+        channelProd?.sku ||
+        targetVariant.sku
+      ).toUpperCase().trim();
+
+      const feePercent = typeof markupPercent === 'number'
+        ? markupPercent
+        : (typeof conn.config?.markupPercent === 'number' ? conn.config.markupPercent : 15);
+      const resolvedBase = resolveBaseCostAndProfit({
+        costPrice: costPrice !== undefined ? Number(costPrice) : targetVariant.costPrice,
+        profit: profit !== undefined ? Number(profit) : targetVariant.profit,
+        retailPrice: targetVariant.retailPrice,
+      });
+      const ship = shippingCharge !== undefined ? Number(shippingCharge) : (targetVariant.shippingCharge || 0);
+      const storeVatEnabled = Boolean(conn.config?.vatEnabled);
+      const storeVatRate = storeVatEnabled && typeof conn.config?.vatRate === 'number' ? conn.config.vatRate : 0;
+
+      const pricing = calculateChannelPricing({
+        costPrice: resolvedBase.costPrice,
+        profit: resolvedBase.profit,
+        retailPrice: resolvedBase.retailPrice,
+        shippingCharge: ship,
+        platformFeePercent: feePercent,
+        vatEnabled: storeVatEnabled,
+        vatRate: storeVatRate,
+      });
+      const finalPrice = Math.max(0.99, pricing.finalStorePrice);
+
+      const effectiveCap =
+        typeof maxDisplayQty === 'number' && maxDisplayQty > 0
+          ? Math.floor(maxDisplayQty)
+          : (typeof conn.config?.ebayMaxDisplayQty === 'number' && conn.config.ebayMaxDisplayQty > 0
+            ? Math.floor(conn.config.ebayMaxDisplayQty)
+            : null);
+
+      const stockAlloc = resolveEbayStockAllocation({
+        trackedStock: invItem?.trackedStock ?? invItem?.availableToAllocate ?? 0,
+        reservedStock: invItem?.reservedStock ?? 0,
+        itemSafetyStock: invItem?.safetyStock ?? 0,
+        orgSettings: orgDoc?.settings,
+        connectionConfig: conn.config,
+        mappingMaxDisplayQty: effectiveCap,
+      });
+
+      if (!channelProd && (resolvedListingId || resolvedSku)) {
+        channelProd = await ChannelProduct.findOne({
+          organizationId: req.tenantId,
+          channelConnectionId: conn._id,
+          channelType: ChannelType.EBAY,
+          $or: [
+            ...(resolvedListingId
+              ? [{ externalListingId: resolvedListingId }, { externalProductId: resolvedListingId }]
+              : []),
+            ...(resolvedSku ? [{ sku: resolvedSku }, { externalVariantId: resolvedSku }] : []),
+          ],
+        });
+      }
+
+      // Optionally sync our stock/price onto the already-live listing (never creating a new listing!)
+      if (resolvedListingId && typeof EbayService.updatePriceAndInventory === 'function') {
+        await EbayService.updatePriceAndInventory(host, token, {
+          sku: resolvedSku,
+          listingId: resolvedListingId,
+          quantity: stockAlloc.pushQuantity,
+          price: finalPrice,
+          marketplaceId,
+          currency,
+          siteId,
+        }).catch(() => {});
+      }
+
+      if (channelProd) {
+        if (resolvedListingId) {
+          channelProd.externalProductId = resolvedListingId;
+          channelProd.externalListingId = resolvedListingId;
+        }
+        channelProd.status = ChannelProductStatus.ACTIVE;
+        channelProd.syncStatus = SyncStatus.SYNCED;
+        channelProd.price = finalPrice;
+        channelProd.inventoryQuantity = stockAlloc.pushQuantity;
+        channelProd.lastSyncedAt = new Date();
+        channelProd.rawPayload = {
+          ...(channelProd.rawPayload || {}),
+          listingId: resolvedListingId || channelProd.rawPayload?.listingId,
+          linkedToExisting: true,
+          shippingCharge: ship,
+          markupPercent: feePercent,
+          vatEnabled: storeVatEnabled,
+          vatRate: storeVatRate,
+        };
+        delete channelProd.rawPayload.unmappedAt;
+        delete channelProd.rawPayload.platformDeletedAt;
+        await channelProd.save();
+      } else {
+        channelProd = await ChannelProduct.create({
+          organizationId: req.tenantId,
+          channelConnectionId: conn._id,
+          channelType: ChannelType.EBAY,
+          externalProductId: resolvedListingId || resolvedSku,
+          externalVariantId: resolvedSku,
+          externalListingId: resolvedListingId || undefined,
+          title: liveItem?.title || product.title,
+          sku: resolvedSku,
+          barcode: targetVariant.barcode || '',
+          price: finalPrice,
+          inventoryQuantity: stockAlloc.pushQuantity,
+          status: ChannelProductStatus.ACTIVE,
+          syncStatus: SyncStatus.SYNCED,
+          lastSyncedAt: new Date(),
+          rawPayload: {
+            listingId: resolvedListingId,
+            linkedToExisting: true,
+            ebayItem: liveItem?.raw || liveItem,
+            shippingCharge: ship,
+            markupPercent: feePercent,
+            vatEnabled: storeVatEnabled,
+            vatRate: storeVatRate,
+          },
+        });
+      }
+
+      // Clean up conflicting ProductMapping rows cleanly (and orphan auto-generated EBAY-<id> stub if replaced)
+      const previousMappings = await ProductMapping.find({
+        organizationId: req.tenantId,
+        channelProductId: channelProd._id,
+      }).lean();
+      for (const prevMap of previousMappings) {
+        if (String(prevMap.canonicalProductId) !== product._id.toString()) {
+          const orphanProd = await CanonicalProduct.findOne({
+            _id: prevMap.canonicalProductId,
+            organizationId: req.tenantId,
+          }).lean();
+          const remainingOtherMaps = await ProductMapping.countDocuments({
+            organizationId: req.tenantId,
+            canonicalProductId: prevMap.canonicalProductId,
+            _id: { $ne: prevMap._id },
+          });
+          if (orphanProd && remainingOtherMaps === 0 && /^EBAY-\d+$/i.test(orphanProd.masterSku || '')) {
+            await ProductVariant.deleteMany({ organizationId: req.tenantId, canonicalProductId: orphanProd._id });
+            await InventoryItem.deleteMany({ organizationId: req.tenantId, sku: orphanProd.masterSku });
+            await CanonicalProduct.deleteOne({ _id: orphanProd._id });
+          }
+          await ProductMapping.deleteOne({ _id: prevMap._id });
+        }
+      }
+
+      const snapshotPayload = {
+        costPrice: pricing.costPrice,
+        profit: pricing.profit,
+        basePrice: pricing.basePrice,
+        shippingCharge: pricing.shippingCharge,
+        markupPercent: feePercent,
+        vatEnabled: pricing.vatEnabled,
+        vatRate: pricing.vatRate,
+        finalStorePrice: finalPrice,
+        stock: stockAlloc.pushQuantity,
+        syncedAt: new Date(),
+      };
+
+      const mapping = await ProductMapping.findOneAndUpdate(
+        {
+          organizationId: req.tenantId,
+          canonicalVariantId: targetVariant._id,
+          channelConnectionId: conn._id,
+        },
+        {
+          $set: {
+            canonicalProductId: product._id,
+            canonicalVariantId: targetVariant._id,
+            channelConnectionId: conn._id,
+            channelProductId: channelProd._id,
+            channelType: ChannelType.EBAY,
+            mappingConfidence: MappingConfidence.MANUAL,
+            syncPrice: true,
+            syncInventory: true,
+            priceModifier: { type: 'PERCENTAGE', value: feePercent },
+            lastPricingSnapshot: snapshotPayload,
+            ...(maxDisplayQty !== undefined ? { ebayMaxDisplayQty: effectiveCap } : {}),
+            status: MappingStatus.MAPPED,
+            updatedAt: new Date(),
+          },
+          $unset: { unmappedAt: 1, unmappedReason: 1 },
+        },
+        { upsert: true, new: true }
+      );
+
+      return res.json({
+        success: true,
+        data: {
+          mapping,
+          channelProduct: channelProd,
+          listingId: resolvedListingId,
+          message: `Linked "${product.title}" directly to existing eBay listing ${resolvedListingId || resolvedSku} without creating a duplicate listing.`,
+        },
+      });
+    } catch (error: any) {
+      logger.error('Failed to link product to existing eBay listing:', error);
+      return res.status(500).json({
+        success: false,
+        error: { message: error.message || 'Failed to link to existing eBay listing' },
       });
     }
   }

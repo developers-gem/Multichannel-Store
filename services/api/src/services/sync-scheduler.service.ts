@@ -4,6 +4,7 @@ import {
   ProductVariant,
   InventoryItem,
   ChannelProduct,
+  Organization,
 } from '../database/models';
 import {
   ChannelType,
@@ -16,6 +17,7 @@ import { EbayService } from './ebay.service';
 import { ShopifyService } from './shopify.service';
 import { logger } from '../utils/logger';
 import { resolveMappingPricing } from '../utils/channel-pricing';
+import { resolveEbayStockAllocation, reconcileEbayDripFeedSale } from '../utils/ebay-stock';
 
 export class SyncSchedulerService {
   private static timer: NodeJS.Timeout | null = null;
@@ -23,9 +25,16 @@ export class SyncSchedulerService {
   private static readonly DEFAULT_INTERVAL_MS = 30 * 1000; // 30 seconds for live bi-directional sync
 
   /**
-   * Start the background bi-directional synchronization scheduler
+   * Start the background bi-directional synchronization scheduler.
+   * Disabled by default so manual Inventory/Import edits stay 100% permanent on both sides
+   * without background polling reverting prices or stock (opt-in via ENABLE_BACKGROUND_SYNC_SCHEDULER=true).
    */
   static start() {
+    if (process.env.ENABLE_BACKGROUND_SYNC_SCHEDULER !== 'true') {
+      logger.info('SyncSchedulerService automatic background polling is disabled (manual/webhook mode active so Inventory changes stay permanent).');
+      return;
+    }
+
     if (this.timer) {
       logger.info('SyncSchedulerService is already running');
       return;
@@ -129,6 +138,8 @@ export class SyncSchedulerService {
 
       const { host, token } = await EbayService.getValidCredentials(conn);
       const { marketplaceId, currency, siteId } = EbayService.resolveMarketplace(conn);
+      const orgDoc: any = await Organization.findById(conn.organizationId).select('settings').lean();
+      const orgSettings = orgDoc?.settings;
 
       for (const mapping of mappings) {
         const variant: any = mapping.canonicalVariantId;
@@ -146,6 +157,15 @@ export class SyncSchedulerService {
         if (!variant || !chProd || !chProd.sku) continue;
         if (chProd.status !== ChannelProductStatus.ACTIVE) continue;
 
+        await reconcileEbayDripFeedSale({
+          organizationId: conn.organizationId,
+          mapping,
+          chProd,
+          conn,
+          liveEbayQty: chProd.inventoryQuantity,
+          orgSettings,
+        });
+
         const invItem = await InventoryItem.findOne({
           organizationId: conn.organizationId,
           canonicalVariantId: variant._id,
@@ -156,11 +176,10 @@ export class SyncSchedulerService {
           continue;
         }
 
-        // Preserve store-specific stock override from Inventory sync if saved in lastPricingSnapshot
+        // Respect store-specific stock override while enforcing eBay safety buffer, oversell protection, and drip-feed cap
         const snapshotStock = typeof (mapping as any).lastPricingSnapshot?.stock === 'number'
           ? (mapping as any).lastPricingSnapshot.stock
           : undefined;
-        const currentStock = snapshotStock !== undefined ? snapshotStock : (invItem?.availableToAllocate ?? 0);
         const resolved = resolveMappingPricing({
           variant,
           product: canonicalProduct,
@@ -169,7 +188,23 @@ export class SyncSchedulerService {
           channelType: conn.channelType,
           defaultMarkupPercent: typeof conn.config?.markupPercent === 'number' ? conn.config.markupPercent : 15,
         });
-        const currentPrice = resolved.finalPrice;
+        const ebayStockAlloc = resolveEbayStockAllocation({
+          trackedStock: invItem?.trackedStock ?? 0,
+          reservedStock: invItem?.reservedStock ?? 0,
+          itemSafetyStock: invItem?.safetyStock ?? 0,
+          orgSettings,
+          connectionConfig: conn.config,
+          mappingMaxDisplayQty: (mapping as any).ebayMaxDisplayQty ?? null,
+          requestedStock: snapshotStock,
+        });
+        const currentStock = ebayStockAlloc.pushQuantity;
+        // If no explicit store snapshot was pushed by the user (e.g. an imported eBay listing),
+        // never auto-push recalculated markups/VAT over live eBay pricing in the background.
+        const hasExplicitSnapshot = Boolean(
+          (mapping as any).lastPricingSnapshot &&
+          typeof (mapping as any).lastPricingSnapshot.finalStorePrice === 'number'
+        );
+        const currentPrice = hasExplicitSnapshot ? resolved.finalPrice : (chProd.price || 0);
 
         // Check if platform data has changed compared to channel product record
         const stockChanged = mapping.syncInventory && chProd.inventoryQuantity !== currentStock;

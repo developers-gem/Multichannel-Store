@@ -18,6 +18,7 @@ import {
 } from '@multichannel/shared';
 import { logger } from '../utils/logger';
 import { NotificationService } from './notification.service';
+import { buildDisambiguatedSku } from '../utils/listing-summary';
 
 export interface IngestEbayItemParams {
   organizationId: mongoose.Types.ObjectId | string;
@@ -122,20 +123,24 @@ export class EbayIngestionService {
       ebayItem.category ||
       'General';
 
-    // 1. Idempotently find or create ChannelProduct
-    let channelProduct = await ChannelProduct.findOne({
-      organizationId,
-      channelConnectionId: connection._id,
-      $or: [
-        { sku: cleanSku },
-        ...(listingId
-          ? [
+    // 1. Idempotently find or create ChannelProduct (scoped by listingId when present so duplicate Seller Hub SKUs remain distinct listings)
+    let channelProduct = await ChannelProduct.findOne(
+      listingId
+        ? {
+            organizationId,
+            channelConnectionId: connection._id,
+            $or: [
               { externalProductId: listingId, externalVariantId: cleanSku },
+              { externalListingId: listingId, sku: cleanSku },
               { externalProductId: listingId, externalVariantId: { $in: ['', null] } },
-            ]
-          : []),
-      ],
-    });
+            ],
+          }
+        : {
+            organizationId,
+            channelConnectionId: connection._id,
+            sku: cleanSku,
+          }
+    );
 
     // NEVER resurrect a product whose ChannelProduct record was marked ENDED (deleted/unmapped from platform)
     if (channelProduct && channelProduct.status === ChannelProductStatus.ENDED) {
@@ -188,36 +193,167 @@ export class EbayIngestionService {
       },
     };
 
+    const hadExistingChannelProduct = Boolean(channelProduct);
     if (channelProduct) {
       Object.assign(channelProduct, channelProductPayload);
       await channelProduct.save();
-    } else {
+    } else if (isLiveActive) {
       channelProduct = await ChannelProduct.create(channelProductPayload);
     }
 
-    // 2. Find or match CanonicalProduct
-    let isNewProduct = false;
-    let canonicalProduct: any = null;
-    const existingVariant = await ProductVariant.findOne({
-      organizationId,
-      sku: cleanSku,
-    });
-
-    if (existingVariant) {
-      canonicalProduct = await CanonicalProduct.findOne({
-        _id: existingVariant.canonicalProductId,
-        organizationId,
-      });
+    if (!isLiveActive || !channelProduct) {
+      return {
+        canonicalProductId: null,
+        canonicalVariantId: null,
+        channelProductId: channelProduct?._id ?? null,
+        mappingId: null,
+        isNewProduct: false,
+        isNewVariant: false,
+        sku: cleanSku,
+        listingId,
+      };
     }
 
-    if (!canonicalProduct) {
-      canonicalProduct = await CanonicalProduct.findOne({
+    // 2. Find or match CanonicalProduct (group multi-variation listings sharing the same listingId together)
+    let isNewProduct = false;
+    let canonicalProduct: any = null;
+    const isMultiVariationItem = Boolean(
+      ebayItem.isVariation ||
+      ebayItem.raw?.isVariation ||
+      ebayItem.raw?.source === 'TRADING_API_VARIATION'
+    );
+    const parentTitle = (
+      ebayItem.parentTitle ||
+      ebayItem.raw?.parentTitle ||
+      (isMultiVariationItem ? ebayItem.description : '') ||
+      title
+    ).trim();
+
+    if (hadExistingChannelProduct && channelProduct?._id) {
+      const existingcpMapping = await ProductMapping.findOne({
+        organizationId,
+        channelProductId: channelProduct._id,
+      });
+      if (existingcpMapping?.canonicalProductId) {
+        canonicalProduct = await CanonicalProduct.findOne({
+          _id: existingcpMapping.canonicalProductId,
+          organizationId,
+        });
+      }
+    }
+
+    let useDisambiguatedSku = false;
+    const disambiguatedKey = listingId ? buildDisambiguatedSku(cleanSku, listingId) : cleanSku;
+
+    if (!canonicalProduct && listingId && disambiguatedKey !== cleanSku) {
+      const disambigVar = await ProductVariant.findOne({
+        organizationId,
+        sku: disambiguatedKey,
+      });
+      if (disambigVar) {
+        canonicalProduct = await CanonicalProduct.findOne({
+          _id: disambigVar.canonicalProductId,
+          organizationId,
+        });
+      }
+    }
+
+    if (!canonicalProduct && !isMultiVariationItem) {
+      const existingVariant = await ProductVariant.findOne({
+        organizationId,
+        sku: cleanSku,
+      });
+
+      if (existingVariant) {
+        // Check if this bare SKU already maps to a DIFFERENT live eBay listingId (duplicate SKU like 6ZD17AE#LS1)
+        const mappedOtherEbay = listingId
+          ? await ProductMapping.findOne({
+              organizationId,
+              canonicalVariantId: existingVariant._id,
+              channelConnectionId: connection._id,
+              status: MappingStatus.MAPPED,
+            })
+          : null;
+        const otherCp: any = mappedOtherEbay?.channelProductId
+          ? (typeof mappedOtherEbay.channelProductId === 'object' && (mappedOtherEbay.channelProductId as any).externalProductId
+              ? mappedOtherEbay.channelProductId
+              : await ChannelProduct.findOne({ _id: mappedOtherEbay.channelProductId }))
+          : null;
+        const otherListingId = String(otherCp?.externalListingId || otherCp?.externalProductId || '').trim();
+        if (otherListingId && otherListingId !== listingId) {
+          useDisambiguatedSku = true;
+        } else {
+          canonicalProduct = await CanonicalProduct.findOne({
+            _id: existingVariant.canonicalProductId,
+            organizationId,
+          });
+        }
+      }
+    }
+
+    // Check if another variation of the same eBay ItemID (listingId) is already mapped to a parent CanonicalProduct
+    if (!canonicalProduct && listingId && isMultiVariationItem) {
+      const siblingChProds = await ChannelProduct.find({
+        organizationId,
+        channelConnectionId: connection._id,
+        channelType: ChannelType.EBAY,
+        $or: [{ externalListingId: listingId }, { externalProductId: listingId }],
+      })
+        .select('_id')
+        .lean();
+
+      if (siblingChProds.length > 0) {
+        const siblingMapping = await ProductMapping.findOne({
+          organizationId,
+          channelConnectionId: connection._id,
+          channelProductId: { $in: siblingChProds.map((cp) => cp._id) },
+        }).lean();
+
+        if (siblingMapping?.canonicalProductId) {
+          canonicalProduct = await CanonicalProduct.findOne({
+            _id: siblingMapping.canonicalProductId,
+            organizationId,
+          });
+        }
+      }
+    }
+
+    if (!canonicalProduct && !useDisambiguatedSku) {
+      const titleCandidates = Array.from(new Set([parentTitle, title].filter(Boolean)));
+      const candidateProd = await CanonicalProduct.findOne({
         organizationId,
         $or: [
+          ...(disambiguatedKey !== cleanSku ? [{ masterSku: disambiguatedKey }] : []),
           { masterSku: cleanSku },
-          { title: { $regex: `^${title.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}$`, $options: 'i' } },
+          ...(listingId ? [{ masterSku: `EBAY-${listingId}` }] : []),
+          ...(!isMultiVariationItem && titleCandidates.length > 0
+            ? titleCandidates.map((t) => ({
+                title: { $regex: `^${t.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}$`, $options: 'i' },
+              }))
+            : []),
         ],
       });
+      if (candidateProd) {
+        const mappedOther = listingId
+          ? await ProductMapping.findOne({
+              organizationId,
+              canonicalProductId: candidateProd._id,
+              channelConnectionId: connection._id,
+              status: MappingStatus.MAPPED,
+            })
+          : null;
+        const otherCp: any = mappedOther?.channelProductId
+          ? (typeof mappedOther.channelProductId === 'object' && (mappedOther.channelProductId as any).externalProductId
+              ? mappedOther.channelProductId
+              : await ChannelProduct.findOne({ _id: mappedOther.channelProductId }))
+          : null;
+        const otherListingId = String(otherCp?.externalListingId || otherCp?.externalProductId || '').trim();
+        if (otherListingId && otherListingId !== listingId) {
+          useDisambiguatedSku = true;
+        } else {
+          canonicalProduct = candidateProd;
+        }
+      }
     }
 
     if (!canonicalProduct) {
@@ -235,17 +371,22 @@ export class EbayIngestionService {
         };
       }
 
+      const masterTitle = isMultiVariationItem ? parentTitle : title;
+      const masterSkuForProduct = isMultiVariationItem && listingId
+        ? `EBAY-${listingId}`
+        : (useDisambiguatedSku ? disambiguatedKey : cleanSku);
       canonicalProduct = await CanonicalProduct.create({
         organizationId,
-        title,
-        masterSku: cleanSku,
+        title: masterTitle,
+        masterSku: masterSkuForProduct,
+        displaySku: isMultiVariationItem && listingId ? `EBAY-${listingId}` : cleanSku,
         description,
         brand,
         category,
         tags: ['eBay'],
         images: images.map((url: string, idx: number) => ({
           url,
-          altText: title,
+          altText: masterTitle,
           position: idx + 1,
           isPrimary: idx === 0,
         })),
@@ -256,7 +397,7 @@ export class EbayIngestionService {
         status: ProductStatus.ACTIVE,
       });
       isNewProduct = true;
-      logger.info(`[eBay Ingestion] Created new CanonicalProduct "${title}" (SKU: ${cleanSku})`);
+      logger.info(`[eBay Ingestion] Created new CanonicalProduct "${masterTitle}" (SKU: ${masterSkuForProduct})`);
     } else if (!wasOutOfSync) {
       // Backfill missing description/images only; never overwrite existing Master Catalog details during polling
       let canonicalChanged = false;
@@ -288,22 +429,46 @@ export class EbayIngestionService {
 
     // 3. Find or create ProductVariant
     let isNewVariant = false;
+    const effectiveVariantSku = useDisambiguatedSku ? disambiguatedKey : cleanSku;
     let variant = await ProductVariant.findOne({
       organizationId,
-      sku: cleanSku,
+      canonicalProductId: canonicalProduct._id,
+      sku: { $in: Array.from(new Set([effectiveVariantSku, cleanSku, disambiguatedKey])) },
     });
+    if (!variant && !useDisambiguatedSku) {
+      variant = await ProductVariant.findOne({
+        organizationId,
+        sku: cleanSku,
+      });
+      if (variant && String(variant.canonicalProductId) !== String(canonicalProduct._id)) {
+        variant = null;
+      }
+    }
 
     if (!variant) {
+      const collision = await ProductVariant.findOne({ organizationId, sku: effectiveVariantSku });
+      const finalVarSku = collision ? disambiguatedKey : effectiveVariantSku;
       variant = await ProductVariant.create({
         organizationId,
         canonicalProductId: canonicalProduct._id,
-        sku: cleanSku,
+        sku: finalVarSku,
+        displaySku: cleanSku,
         title,
         costPrice: price,
         profit: 0,
         retailPrice: price,
       });
       isNewVariant = true;
+      if (!isNewProduct) {
+        const variantCount = await ProductVariant.countDocuments({
+          organizationId,
+          canonicalProductId: canonicalProduct._id,
+        });
+        if (canonicalProduct.totalVariants !== variantCount) {
+          canonicalProduct.totalVariants = variantCount;
+          await canonicalProduct.save();
+        }
+      }
       logger.info(`[eBay Ingestion] Created ProductVariant for SKU ${cleanSku}`);
     } else if (!variant.isDataChanged && !wasOutOfSync) {
       let varChanged = false;
@@ -365,12 +530,13 @@ export class EbayIngestionService {
     });
 
     if (mapping) {
-      // Preserve recent store-level pricing/stock snapshots against stale eBay polling reads
+      // Permanently preserve explicit user-pushed pricing/stock snapshots against stale eBay polling reads
       const ebaySnap = (mapping as any).lastPricingSnapshot;
-      const withinEbaySnapGrace = Boolean(
-        ebaySnap?.syncedAt && Date.now() - new Date(ebaySnap.syncedAt).getTime() < 5 * 60 * 1000
+      const hasExplicitSnapshot = Boolean(
+        ebaySnap &&
+        (typeof ebaySnap.finalStorePrice === 'number' || typeof ebaySnap.stock === 'number')
       );
-      if (withinEbaySnapGrace && channelProduct) {
+      if (hasExplicitSnapshot && channelProduct && mapping.status === MappingStatus.MAPPED) {
         let snapPreserved = false;
         if (typeof ebaySnap.finalStorePrice === 'number' && channelProduct.price !== ebaySnap.finalStorePrice) {
           channelProduct.price = ebaySnap.finalStorePrice;

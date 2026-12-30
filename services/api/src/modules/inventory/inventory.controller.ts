@@ -10,6 +10,7 @@ import {
   ChannelConnection,
   ProductMapping,
   ChannelProduct,
+  Organization,
 } from '../../database/models';
 import {
   InventoryChangeType,
@@ -29,6 +30,8 @@ import { logger } from '../../utils/logger';
 import { ShopifyService } from '../../services/shopify.service';
 import { EbayService } from '../../services/ebay.service';
 import { escapeRegex } from '../../utils/channel-pricing';
+import { resolveEbayStockAllocation } from '../../utils/ebay-stock';
+import { summarizePricingForProduct, resolveDisplaySku, decodeHtmlEntities, formatCleanVariationTitle } from '../../utils/listing-summary';
 
 export class InventoryController {
   /**
@@ -83,6 +86,10 @@ export class InventoryController {
       relistIfEnded = false,
     } = params;
 
+    const variationSpecifics =
+      channelProd?.rawPayload?.variationSpecifics ||
+      channelProd?.rawPayload?.ebayItem?.variationSpecifics;
+
     const firstAttempt = await EbayService.updatePriceAndInventory(host, token, {
       sku,
       listingId,
@@ -91,6 +98,7 @@ export class InventoryController {
       marketplaceId,
       currency,
       siteId,
+      variationSpecifics,
     });
 
     if (firstAttempt.success) {
@@ -122,6 +130,7 @@ export class InventoryController {
         marketplaceId,
         currency,
         siteId,
+        variationSpecifics,
       });
       if (retryAttempt.success) {
         return {
@@ -219,22 +228,449 @@ export class InventoryController {
     };
   }
 
+  private static enrichInventoryRecord(
+    item: any,
+    ctx: {
+      mappings: any[];
+      activeConnections: any[];
+      allocations: any[];
+      org: any;
+      channelConnectionId?: string;
+    }
+  ) {
+    const { mappings, activeConnections, allocations, org, channelConnectionId } = ctx;
+    const variant: any = item.canonicalVariantId;
+    const product: any = variant?.canonicalProductId;
+
+    const variantMappings = mappings.filter(
+      (m: any) => m.canonicalVariantId?.toString() === variant?._id?.toString()
+    );
+
+    const itemAllocations = allocations.filter(
+      (a: any) => a.canonicalVariantId?.toString() === variant?._id?.toString()
+    );
+
+    const trackedStock = item.trackedStock ?? 0;
+    const availableToAllocate = item.availableToAllocate ?? 0;
+    const lowStockThreshold = item.lowStockThreshold ?? 5;
+
+    let healthStatus: 'IN_STOCK' | 'LOW_STOCK' | 'OUT_OF_STOCK' = 'IN_STOCK';
+    if (trackedStock <= 0) {
+      healthStatus = 'OUT_OF_STOCK';
+    } else if (availableToAllocate <= lowStockThreshold) {
+      healthStatus = 'LOW_STOCK';
+    }
+
+    const retailPrice = roundCurrency(variant?.retailPrice ?? product?.defaultRetailPrice ?? 0);
+    const costPrice = roundCurrency(variant?.costPrice ?? product?.defaultCostPrice ?? 0);
+    const profit =
+      typeof variant?.profit === 'number'
+        ? roundCurrency(variant.profit)
+        : typeof product?.defaultProfit === 'number'
+          ? roundCurrency(product.defaultProfit)
+          : roundCurrency(Math.max(0, retailPrice - costPrice));
+    const shippingCharge = roundCurrency(variant?.shippingCharge ?? item.shippingCharge ?? product?.shippingCharge ?? 0);
+    const vatEnabled =
+      variant?.vatEnabled !== undefined ? Boolean(variant.vatEnabled) : Boolean(product?.vatEnabled);
+    const vatRate = vatEnabled
+      ? typeof variant?.vatRate === 'number' && variant.vatRate > 0
+        ? variant.vatRate
+        : typeof product?.vatRate === 'number'
+          ? product.vatRate
+          : 0
+      : 0;
+    const status = product?.status || ProductStatus.ACTIVE;
+
+    const hasExplicitDataChanged = item.isDataChanged === true || variant?.isDataChanged === true;
+    const hasUnsyncedMapping =
+      variantMappings.length > 0 &&
+      variantMappings.some((m: any) => {
+        const chProd: any = m.channelProductId;
+        return chProd?.syncStatus !== SyncStatus.SYNCED;
+      });
+    const isNeverSynced = variantMappings.length === 0;
+    const isDataChanged = hasExplicitDataChanged || hasUnsyncedMapping;
+
+    const channelDetails = activeConnections.map((conn: any) => {
+      const m: any = variantMappings.find(
+        (mapping: any) => mapping.channelConnectionId?._id?.toString() === conn._id?.toString()
+      );
+      const chProd: any = m?.channelProductId;
+      const snapshot: any = m?.lastPricingSnapshot;
+      const rawPayload: any = chProd?.rawPayload;
+      const defaultFee =
+        conn.channelType === ChannelType.EBAY ? 15 : conn.channelType === ChannelType.SHOPIFY ? 5 : 10;
+
+      const previousStock =
+        typeof snapshot?.stock === 'number'
+          ? snapshot.stock
+          : typeof chProd?.inventoryQuantity === 'number'
+            ? chProd.inventoryQuantity
+            : availableToAllocate;
+      const previousCostPrice = roundCurrency(typeof snapshot?.costPrice === 'number' ? snapshot.costPrice : costPrice);
+      const previousProfit = roundCurrency(typeof snapshot?.profit === 'number' ? snapshot.profit : profit);
+      const previousBasePrice = roundCurrency(typeof snapshot?.basePrice === 'number' ? snapshot.basePrice : retailPrice);
+      const previousShippingCharge = roundCurrency(
+        typeof snapshot?.shippingCharge === 'number'
+          ? snapshot.shippingCharge
+          : typeof rawPayload?.shippingCharge === 'number'
+            ? rawPayload.shippingCharge
+            : shippingCharge
+      );
+      const previousMarkupPercent = roundCurrency(
+        typeof snapshot?.markupPercent === 'number'
+          ? snapshot.markupPercent
+          : m?.priceModifier?.type === 'PERCENTAGE' && typeof m.priceModifier.value === 'number'
+            ? m.priceModifier.value
+            : typeof rawPayload?.markupPercent === 'number'
+              ? rawPayload.markupPercent
+              : defaultFee
+      );
+      const storeVatEnabled = Boolean(conn.config?.vatEnabled);
+      const storeVatRate =
+        storeVatEnabled && typeof conn.config?.vatRate === 'number' ? roundCurrency(conn.config.vatRate) : 0;
+      const previousVatEnabled = storeVatEnabled;
+      const previousVatRate = storeVatRate;
+      const previousFinalStorePrice =
+        typeof snapshot?.finalStorePrice === 'number'
+          ? roundCurrency(snapshot.finalStorePrice)
+          : typeof chProd?.price === 'number'
+            ? roundCurrency(chProd.price)
+            : null;
+
+      const isEbayConn = conn.channelType === ChannelType.EBAY;
+      const storeMaxDisplayQty =
+        isEbayConn && typeof conn.config?.ebayMaxDisplayQty === 'number' && conn.config.ebayMaxDisplayQty > 0
+          ? conn.config.ebayMaxDisplayQty
+          : null;
+      const mappingMaxDisplayQty =
+        isEbayConn && typeof m?.ebayMaxDisplayQty === 'number' && m.ebayMaxDisplayQty > 0
+          ? m.ebayMaxDisplayQty
+          : null;
+      const ebayStockAlloc = isEbayConn
+        ? resolveEbayStockAllocation({
+            trackedStock,
+            reservedStock: item.reservedStock ?? 0,
+            itemSafetyStock: item.safetyStock ?? 0,
+            orgSettings: (org as any)?.settings,
+            connectionConfig: conn.config,
+            mappingMaxDisplayQty,
+          })
+        : null;
+
+      return {
+        connectionId: conn._id,
+        name: conn.name,
+        channelType: conn.channelType,
+        storeVatEnabled,
+        storeVatRate,
+        ebayMaxDisplayQty: mappingMaxDisplayQty,
+        storeMaxDisplayQty,
+        ebaySafetyBuffer: ebayStockAlloc ? ebayStockAlloc.safetyBufferApplied : 0,
+        ebaySafeMaxAvailable: ebayStockAlloc ? ebayStockAlloc.protectedAvailable : availableToAllocate,
+        preventOversell: isEbayConn ? (org as any)?.settings?.preventOversell !== false : false,
+        isMapped: !!m,
+        channelProductStatus: chProd?.status || null,
+        mappingStatus: m?.status || null,
+        isEndedOnChannel: Boolean(chProd?.status === ChannelProductStatus.ENDED),
+        syncStatus: m
+          ? chProd?.status === ChannelProductStatus.ENDED
+            ? 'ENDED'
+            : chProd?.syncStatus || SyncStatus.SYNCED
+          : 'NOT_MAPPED',
+        channelPrice:
+          typeof snapshot?.finalStorePrice === 'number'
+            ? roundCurrency(snapshot.finalStorePrice)
+            : roundCurrency(chProd?.price ?? retailPrice),
+        channelStock:
+          typeof snapshot?.stock === 'number'
+            ? snapshot.stock
+            : chProd?.inventoryQuantity ?? availableToAllocate,
+        externalProductId: chProd?.externalProductId ?? null,
+        externalListingId: chProd?.externalListingId || chProd?.externalProductId || null,
+        externalVariantId: chProd?.externalVariantId ?? null,
+        lastSyncedAt: snapshot?.syncedAt || chProd?.lastSyncedAt || m?.updatedAt || null,
+        priceModifier: m?.priceModifier ?? null,
+        lastPricingSnapshot: snapshot ?? null,
+        previousStock,
+        previousCostPrice,
+        previousProfit,
+        previousBasePrice,
+        previousShippingCharge,
+        previousMarkupPercent,
+        previousVatEnabled,
+        previousVatRate,
+        previousFinalStorePrice,
+      };
+    });
+
+    const pricingSummary = summarizePricingForProduct({
+      variants: variant ? [variant] : [],
+      mappings: variantMappings,
+      activeConnections,
+      channelConnectionId: channelConnectionId || undefined,
+      fallbackDefaultPrice: retailPrice,
+    });
+
+    return {
+      ...item,
+      displaySku: resolveDisplaySku(variant || item),
+      variantTitle: formatCleanVariationTitle({
+        parentTitle: product?.title || '',
+        variationTitle: variant?.title || resolveDisplaySku(variant || item),
+        sku: resolveDisplaySku(variant || item),
+      }),
+      productTitle: decodeHtmlEntities(product?.title || variant?.title || resolveDisplaySku(variant || item)),
+      canonicalProductId: product?._id || variant?.canonicalProductId || null,
+      brand: product?.brand || 'Generic',
+      category: product?.category || 'General',
+      retailPrice,
+      costPrice,
+      profit,
+      shippingCharge,
+      vatEnabled,
+      vatRate,
+      primaryListingId: pricingSummary.primaryListingId,
+      storePrice: pricingSummary.storePrice,
+      storePrices: pricingSummary.storePrices,
+      status,
+      healthStatus,
+      isLowStock: healthStatus === 'LOW_STOCK',
+      isOutOfStock: healthStatus === 'OUT_OF_STOCK',
+      isDataChanged,
+      isNeverSynced,
+      mappings: variantMappings,
+      channels: channelDetails,
+      allocations: itemAllocations,
+    };
+  }
+
   // GET /api/v1/inventory - List stock items with comprehensive SKU, price, shipping, health status, and channel sync info
   static async list(req: Request, res: Response) {
     try {
       const page = parseInt(req.query.page as string) || 1;
       const limit = parseInt(req.query.limit as string) || 50;
       const lowStockOnly = req.query.lowStock === 'true';
+      const grouped = req.query.grouped === 'true';
       const search = (req.query.search as string || '').trim();
       const channelConnectionId = ((req.query.channelConnectionId as string) || (req.query.channelId as string) || '').trim();
 
-      const query: any = { organizationId: req.tenantId };
       const storeInventoryMappingFilter = {
         $or: [
           { status: MappingStatus.MAPPED },
           { status: MappingStatus.UNMAPPED, unmappedReason: { $regex: /ended/i } },
         ],
       };
+
+      const connQuery: any = {
+        organizationId: req.tenantId,
+        status: ChannelStatus.ACTIVE,
+      };
+      if (channelConnectionId) {
+        connQuery._id = channelConnectionId;
+      }
+
+      const [activeConnections, org] = await Promise.all([
+        ChannelConnection.find(connQuery).select('name channelType status lastSyncAt config').lean(),
+        Organization.findById(req.tenantId).select('settings').lean(),
+      ]);
+
+      // Server-side parent product grouping mode (1 row per CanonicalProduct; multi-variation products contain nested `variants[]`)
+      if (grouped) {
+        const prodQuery: any = { organizationId: req.tenantId };
+        if (channelConnectionId) {
+          const mappedProductIds = await ProductMapping.distinct('canonicalProductId', {
+            organizationId: req.tenantId,
+            channelConnectionId,
+            ...storeInventoryMappingFilter,
+          });
+          prodQuery._id = { $in: mappedProductIds };
+        }
+        if (search) {
+          const safeSearch = escapeRegex(search);
+          const matchingVariantProdIds = await ProductVariant.distinct('canonicalProductId', {
+            organizationId: req.tenantId,
+            $or: [
+              { sku: { $regex: safeSearch, $options: 'i' } },
+              { displaySku: { $regex: safeSearch, $options: 'i' } },
+              { title: { $regex: safeSearch, $options: 'i' } },
+            ],
+          });
+          prodQuery.$or = [
+            { title: { $regex: safeSearch, $options: 'i' } },
+            { masterSku: { $regex: safeSearch, $options: 'i' } },
+            { displaySku: { $regex: safeSearch, $options: 'i' } },
+            { brand: { $regex: safeSearch, $options: 'i' } },
+            ...(matchingVariantProdIds.length > 0 ? [{ _id: { $in: matchingVariantProdIds } }] : []),
+          ];
+        }
+        if (lowStockOnly) {
+          const lowVariantIds = await InventoryItem.distinct('canonicalVariantId', {
+            organizationId: req.tenantId,
+            $expr: { $lte: ['$availableToAllocate', '$lowStockThreshold'] },
+          });
+          const lowProdIds = await ProductVariant.distinct('canonicalProductId', {
+            organizationId: req.tenantId,
+            _id: { $in: lowVariantIds },
+          });
+          prodQuery._id = prodQuery._id
+            ? { $in: lowProdIds.filter((id: any) => prodQuery._id.$in.some((x: any) => String(x) === String(id))) }
+            : { $in: lowProdIds };
+        }
+
+        const total = await CanonicalProduct.countDocuments(prodQuery);
+        const parentProducts = await CanonicalProduct.find(prodQuery)
+          .sort({ updatedAt: -1, createdAt: -1 })
+          .skip((page - 1) * limit)
+          .limit(limit)
+          .lean();
+
+        const parentIds = parentProducts.map((p: any) => p._id);
+        const allVariants = await ProductVariant.find({
+          organizationId: req.tenantId,
+          canonicalProductId: { $in: parentIds },
+        }).lean();
+
+        const allVariantIds = allVariants.map((v: any) => v._id);
+        const invFilter: any = {
+          organizationId: req.tenantId,
+          canonicalVariantId: { $in: allVariantIds },
+        };
+        const [allInvItems, allMappings, allAllocations] = await Promise.all([
+          InventoryItem.find(invFilter).lean(),
+          ProductMapping.find({
+            organizationId: req.tenantId,
+            canonicalVariantId: { $in: allVariantIds },
+            ...storeInventoryMappingFilter,
+            ...(channelConnectionId ? { channelConnectionId } : {}),
+          })
+            .populate('channelConnectionId', 'name channelType status config')
+            .populate('channelProductId', 'status externalProductId externalVariantId externalListingId sku title price inventoryQuantity syncStatus lastSyncedAt rawPayload')
+            .lean(),
+          InventoryAllocation.find({
+            organizationId: req.tenantId,
+            canonicalVariantId: { $in: allVariantIds },
+            ...(channelConnectionId ? { channelConnectionId } : {}),
+          })
+            .populate('channelConnectionId', 'name channelType')
+            .lean(),
+        ]);
+
+        const groupedRows = parentProducts.map((prod: any) => {
+          const prodVars = allVariants.filter(
+            (v: any) => String(v.canonicalProductId) === String(prod._id)
+          );
+          const prodMappings = allMappings.filter(
+            (m: any) => String(m.canonicalProductId) === String(prod._id)
+          );
+
+          const hydratedVariants = prodVars.map((v: any) => {
+            const rawInv = allInvItems.find(
+              (inv: any) => String(inv.canonicalVariantId) === String(v._id)
+            ) || {
+              _id: `virtual-${String(v._id)}`,
+              organizationId: prod.organizationId,
+              canonicalVariantId: v._id,
+              sku: v.sku,
+              trackedStock: 0,
+              reservedStock: 0,
+              safetyStock: 0,
+              availableToAllocate: 0,
+              lowStockThreshold: 5,
+            };
+            return InventoryController.enrichInventoryRecord(
+              { ...rawInv, canonicalVariantId: { ...v, canonicalProductId: prod } },
+              { mappings: prodMappings, activeConnections, allocations: allAllocations, org, channelConnectionId }
+            );
+          });
+
+          const totalTrackedStock = hydratedVariants.reduce((sum, v) => sum + (v.trackedStock || 0), 0);
+          const totalAvailableToAllocate = hydratedVariants.reduce((sum, v) => sum + (v.availableToAllocate || 0), 0);
+          const anyOutOfStock = hydratedVariants.some((v) => v.healthStatus === 'OUT_OF_STOCK');
+          const allOutOfStock = hydratedVariants.length > 0 && hydratedVariants.every((v) => v.healthStatus === 'OUT_OF_STOCK');
+          const anyLowStock = hydratedVariants.some((v) => v.healthStatus === 'LOW_STOCK');
+          const healthStatus = allOutOfStock ? 'OUT_OF_STOCK' : (anyLowStock || anyOutOfStock ? 'LOW_STOCK' : 'IN_STOCK');
+          const isDataChanged = hydratedVariants.some((v) => v.isDataChanged);
+
+          const pricingSummary = summarizePricingForProduct({
+            variants: prodVars,
+            mappings: prodMappings,
+            activeConnections,
+            channelConnectionId: channelConnectionId || undefined,
+            fallbackDefaultPrice: prod.defaultRetailPrice ?? hydratedVariants[0]?.retailPrice ?? 0,
+          });
+
+          const firstVar = hydratedVariants[0];
+          const mergedChannels = (firstVar?.channels || []).map((baseCh: any) => {
+            const matchingVariantChannels = hydratedVariants
+              .map((hv: any) =>
+                (hv.channels || []).find(
+                  (c: any) => String(c.connectionId) === String(baseCh.connectionId)
+                )
+              )
+              .filter(Boolean);
+            const mappedEntry = matchingVariantChannels.find((c: any) => c.isMapped);
+            const representative = mappedEntry || baseCh;
+            return {
+              ...representative,
+              isMapped: Boolean(mappedEntry),
+              isEndedOnChannel:
+                matchingVariantChannels.length > 0 &&
+                matchingVariantChannels.every((c: any) => c.isEndedOnChannel),
+            };
+          });
+          return {
+            _id: prod._id,
+            canonicalProductId: prod._id,
+            title: decodeHtmlEntities(prod.title || ''),
+            productTitle: decodeHtmlEntities(prod.title || ''),
+            masterSku: prod.masterSku,
+            displaySku: resolveDisplaySku(prod),
+            sku: resolveDisplaySku(prod),
+            brand: prod.brand || 'Generic',
+            category: prod.category || 'General',
+            status: prod.status || ProductStatus.ACTIVE,
+            totalVariants: hydratedVariants.length || prod.totalVariants || 1,
+            trackedStock: totalTrackedStock,
+            availableToAllocate: totalAvailableToAllocate,
+            totalTrackedStock,
+            totalAvailableToAllocate,
+            healthStatus,
+            isLowStock: healthStatus === 'LOW_STOCK',
+            isOutOfStock: healthStatus === 'OUT_OF_STOCK',
+            isDataChanged,
+            shippingCharge: roundCurrency(prod.shippingCharge ?? firstVar?.shippingCharge ?? 0),
+            defaultCostPrice: roundCurrency(prod.defaultCostPrice ?? firstVar?.costPrice ?? 0),
+            defaultProfit: roundCurrency(prod.defaultProfit ?? firstVar?.profit ?? 0),
+            retailPrice: roundCurrency(prod.defaultRetailPrice ?? firstVar?.retailPrice ?? 0),
+            costPrice: roundCurrency(prod.defaultCostPrice ?? firstVar?.costPrice ?? 0),
+            profit: roundCurrency(prod.defaultProfit ?? firstVar?.profit ?? 0),
+            defaultPriceMin: pricingSummary.defaultPriceMin,
+            defaultPriceMax: pricingSummary.defaultPriceMax,
+            storePrice: pricingSummary.storePrice,
+            storePriceMin: pricingSummary.storePriceMin,
+            storePriceMax: pricingSummary.storePriceMax,
+            storePrices: pricingSummary.storePrices,
+            primaryListingId: pricingSummary.primaryListingId,
+            channels: mergedChannels,
+            variants: hydratedVariants,
+          };
+        });
+
+        return res.json({
+          success: true,
+          data: groupedRows,
+          grouped: true,
+          pagination: {
+            page,
+            limit,
+            total,
+            totalPages: Math.ceil(total / limit),
+          },
+        });
+      }
+
+      const query: any = { organizationId: req.tenantId };
       if (channelConnectionId) {
         const mappedVariantIds = await ProductMapping.distinct('canonicalVariantId', {
           organizationId: req.tenantId,
@@ -247,17 +683,29 @@ export class InventoryController {
         query.$expr = { $lte: ['$availableToAllocate', '$lowStockThreshold'] };
       }
       if (search) {
-        query.sku = { $regex: escapeRegex(search), $options: 'i' };
+        const safeSearch = escapeRegex(search);
+        const matchingDisplayVariantIds = await ProductVariant.distinct('_id', {
+          organizationId: req.tenantId,
+          $or: [
+            { sku: { $regex: safeSearch, $options: 'i' } },
+            { displaySku: { $regex: safeSearch, $options: 'i' } },
+            { title: { $regex: safeSearch, $options: 'i' } },
+          ],
+        });
+        query.$or = [
+          { sku: { $regex: safeSearch, $options: 'i' } },
+          ...(matchingDisplayVariantIds.length > 0 ? [{ canonicalVariantId: { $in: matchingDisplayVariantIds } }] : []),
+        ];
       }
 
       const total = await InventoryItem.countDocuments(query);
       const items = await InventoryItem.find(query)
         .populate({
           path: 'canonicalVariantId',
-          select: 'title sku costPrice profit retailPrice shippingCharge vatEnabled vatRate isDataChanged lastSyncedAt canonicalProductId options barcode weight weightUnit',
+          select: 'title sku displaySku costPrice profit retailPrice shippingCharge vatEnabled vatRate isDataChanged lastSyncedAt canonicalProductId options barcode weight weightUnit',
           populate: {
             path: 'canonicalProductId',
-            select: 'title brand masterSku status category images shippingCharge defaultRetailPrice defaultCostPrice defaultProfit vatEnabled vatRate',
+            select: 'title brand masterSku displaySku status category shippingCharge defaultRetailPrice defaultCostPrice defaultProfit vatEnabled vatRate',
           },
         })
         .sort({ updatedAt: -1 })
@@ -265,10 +713,8 @@ export class InventoryController {
         .limit(limit)
         .lean();
 
-      // Collect variant IDs
       const variantIds = items.map((i) => i.canonicalVariantId?._id).filter(Boolean);
 
-      // Fetch all active channel mappings (plus eBay ended items for 1-click Relist & Sync visibility)
       const mappingsQuery: any = {
         organizationId: req.tenantId,
         canonicalVariantId: { $in: variantIds },
@@ -277,24 +723,6 @@ export class InventoryController {
       if (channelConnectionId) {
         mappingsQuery.channelConnectionId = channelConnectionId;
       }
-      const mappings = await ProductMapping.find(mappingsQuery)
-        .populate('channelConnectionId', 'name channelType status config')
-        .populate('channelProductId', 'status externalProductId externalVariantId externalListingId title price inventoryQuantity syncStatus lastSyncedAt rawPayload')
-        .lean();
-
-      // Fetch active channel connections in this organization (Shopify, eBay, etc.)
-      const connQuery: any = {
-        organizationId: req.tenantId,
-        status: ChannelStatus.ACTIVE,
-      };
-      if (channelConnectionId) {
-        connQuery._id = channelConnectionId;
-      }
-      const activeConnections = await ChannelConnection.find(connQuery)
-        .select('name channelType status lastSyncAt config')
-        .lean();
-
-      // Fetch allocations for these items
       const allocQuery: any = {
         organizationId: req.tenantId,
         canonicalVariantId: { $in: variantIds },
@@ -302,157 +730,26 @@ export class InventoryController {
       if (channelConnectionId) {
         allocQuery.channelConnectionId = channelConnectionId;
       }
-      const allocations = await InventoryAllocation.find(allocQuery)
-        .populate('channelConnectionId', 'name channelType')
-        .lean();
 
-      const enrichedItems = items.map((item: any) => {
-        const variant: any = item.canonicalVariantId;
-        const product: any = variant?.canonicalProductId;
+      const [mappings, allocations] = await Promise.all([
+        ProductMapping.find(mappingsQuery)
+          .populate('channelConnectionId', 'name channelType status config')
+          .populate('channelProductId', 'status externalProductId externalVariantId externalListingId sku title price inventoryQuantity syncStatus lastSyncedAt rawPayload')
+          .lean(),
+        InventoryAllocation.find(allocQuery)
+          .populate('channelConnectionId', 'name channelType')
+          .lean(),
+      ]);
 
-        const variantMappings = mappings.filter(
-          (m: any) => m.canonicalVariantId?.toString() === variant?._id?.toString()
-        );
-
-        const itemAllocations = allocations.filter(
-          (a: any) => a.canonicalVariantId?.toString() === variant?._id?.toString()
-        );
-
-        const trackedStock = item.trackedStock ?? 0;
-        const availableToAllocate = item.availableToAllocate ?? 0;
-        const lowStockThreshold = item.lowStockThreshold ?? 5;
-
-        // Determine Health Status
-        let healthStatus = 'IN_STOCK';
-        if (trackedStock <= 0) {
-          healthStatus = 'OUT_OF_STOCK';
-        } else if (availableToAllocate <= lowStockThreshold) {
-          healthStatus = 'LOW_STOCK';
-        }
-
-        // Determine Price, Profit, Shipping & VAT
-        const retailPrice = variant?.retailPrice ?? product?.defaultRetailPrice ?? 0;
-        const costPrice = variant?.costPrice ?? product?.defaultCostPrice ?? 0;
-        const profit = typeof variant?.profit === 'number'
-          ? variant.profit
-          : (typeof product?.defaultProfit === 'number'
-            ? product.defaultProfit
-            : roundCurrency(Math.max(0, retailPrice - costPrice)));
-        const shippingCharge = variant?.shippingCharge ?? item.shippingCharge ?? product?.shippingCharge ?? 0;
-        const vatEnabled = variant?.vatEnabled !== undefined
-          ? Boolean(variant.vatEnabled)
-          : Boolean(product?.vatEnabled);
-        const vatRate = vatEnabled
-          ? (typeof variant?.vatRate === 'number' && variant.vatRate > 0
-            ? variant.vatRate
-            : (typeof product?.vatRate === 'number' ? product.vatRate : 0))
-          : 0;
-        const status = product?.status || ProductStatus.ACTIVE;
-
-        // Check if row data changed / out-of-sync
-        const hasExplicitDataChanged = item.isDataChanged === true || variant?.isDataChanged === true;
-        const hasUnsyncedMapping = variantMappings.length > 0 && variantMappings.some((m: any) => {
-          const chProd: any = m.channelProductId;
-          return chProd?.syncStatus !== SyncStatus.SYNCED;
-        });
-        const isNeverSynced = variantMappings.length === 0;
-
-        const isDataChanged = hasExplicitDataChanged || hasUnsyncedMapping;
-
-        // Channel summary list with resolved previous store pricing & stock snapshots
-        const channelDetails = activeConnections.map((conn: any) => {
-          const m: any = variantMappings.find(
-            (mapping: any) => mapping.channelConnectionId?._id?.toString() === conn._id?.toString()
-          );
-          const chProd: any = m?.channelProductId;
-          const snapshot: any = m?.lastPricingSnapshot;
-          const rawPayload: any = chProd?.rawPayload;
-          const defaultFee = conn.channelType === ChannelType.EBAY
-            ? 15
-            : (conn.channelType === ChannelType.SHOPIFY ? 5 : 10);
-
-          const previousStock = typeof snapshot?.stock === 'number'
-            ? snapshot.stock
-            : (typeof chProd?.inventoryQuantity === 'number' ? chProd.inventoryQuantity : availableToAllocate);
-          const previousCostPrice = typeof snapshot?.costPrice === 'number' ? snapshot.costPrice : costPrice;
-          const previousProfit = typeof snapshot?.profit === 'number' ? snapshot.profit : profit;
-          const previousBasePrice = typeof snapshot?.basePrice === 'number' ? snapshot.basePrice : retailPrice;
-          const previousShippingCharge = typeof snapshot?.shippingCharge === 'number'
-            ? snapshot.shippingCharge
-            : (typeof rawPayload?.shippingCharge === 'number' ? rawPayload.shippingCharge : shippingCharge);
-          const previousMarkupPercent = typeof snapshot?.markupPercent === 'number'
-            ? snapshot.markupPercent
-            : (m?.priceModifier?.type === 'PERCENTAGE' && typeof m.priceModifier.value === 'number'
-              ? m.priceModifier.value
-              : (typeof rawPayload?.markupPercent === 'number' ? rawPayload.markupPercent : defaultFee));
-          const storeVatEnabled = Boolean(conn.config?.vatEnabled);
-          const storeVatRate = storeVatEnabled && typeof conn.config?.vatRate === 'number'
-            ? conn.config.vatRate
-            : 0;
-          const previousVatEnabled = storeVatEnabled;
-          const previousVatRate = storeVatRate;
-          const previousFinalStorePrice = typeof snapshot?.finalStorePrice === 'number'
-            ? snapshot.finalStorePrice
-            : (typeof chProd?.price === 'number' ? chProd.price : null);
-
-          return {
-            connectionId: conn._id,
-            name: conn.name,
-            channelType: conn.channelType,
-            storeVatEnabled,
-            storeVatRate,
-            isMapped: !!m,
-            channelProductStatus: chProd?.status || null,
-            mappingStatus: m?.status || null,
-            isEndedOnChannel: Boolean(chProd?.status === ChannelProductStatus.ENDED),
-            syncStatus: m ? (chProd?.status === ChannelProductStatus.ENDED ? 'ENDED' : (chProd?.syncStatus || SyncStatus.SYNCED)) : 'NOT_MAPPED',
-            channelPrice: typeof snapshot?.finalStorePrice === 'number'
-              ? snapshot.finalStorePrice
-              : (chProd?.price ?? retailPrice),
-            channelStock: typeof snapshot?.stock === 'number'
-              ? snapshot.stock
-              : (chProd?.inventoryQuantity ?? availableToAllocate),
-            externalProductId: chProd?.externalProductId ?? null,
-            externalListingId: chProd?.externalListingId || chProd?.externalProductId || null,
-            externalVariantId: chProd?.externalVariantId ?? null,
-            lastSyncedAt: snapshot?.syncedAt || chProd?.lastSyncedAt || m?.updatedAt || null,
-            priceModifier: m?.priceModifier ?? null,
-            lastPricingSnapshot: snapshot ?? null,
-            previousStock,
-            previousCostPrice,
-            previousProfit,
-            previousBasePrice,
-            previousShippingCharge,
-            previousMarkupPercent,
-            previousVatEnabled,
-            previousVatRate,
-            previousFinalStorePrice,
-          };
-        });
-
-        return {
-          ...item,
-          variantTitle: variant?.title || item.sku,
-          productTitle: product?.title || variant?.title || item.sku,
-          brand: product?.brand || 'Generic',
-          category: product?.category || 'General',
-          retailPrice,
-          costPrice,
-          profit,
-          shippingCharge,
-          vatEnabled,
-          vatRate,
-          status,
-          healthStatus,
-          isLowStock: healthStatus === 'LOW_STOCK',
-          isOutOfStock: healthStatus === 'OUT_OF_STOCK',
-          isDataChanged,
-          isNeverSynced,
-          mappings: variantMappings,
-          channels: channelDetails,
-          allocations: itemAllocations,
-        };
-      });
+      const enrichedItems = items.map((item: any) =>
+        InventoryController.enrichInventoryRecord(item, {
+          mappings,
+          activeConnections,
+          allocations,
+          org,
+          channelConnectionId,
+        })
+      );
 
       return res.json({
         success: true,
@@ -637,6 +934,7 @@ export class InventoryController {
         });
         let propagatedSuccessCount = 0;
         let propagatedFailCount = 0;
+        const orgForAdjust: any = await Organization.findById(req.tenantId).select('settings').lean();
 
         for (const m of mappings) {
           const conn: any = m.channelConnectionId;
@@ -716,6 +1014,16 @@ export class InventoryController {
               const { host, token } = await EbayService.getValidCredentials(conn);
               const { marketplaceId, currency, siteId } = EbayService.resolveMarketplace(conn);
               const existingListingId = chProd.externalListingId || (chProd.externalProductId && /^\d+$/.test(chProd.externalProductId) ? chProd.externalProductId : undefined);
+              const ebayAdjustAlloc = resolveEbayStockAllocation({
+                trackedStock: item.trackedStock,
+                reservedStock: item.reservedStock,
+                itemSafetyStock: item.safetyStock,
+                orgSettings: orgForAdjust?.settings,
+                connectionConfig: conn.config,
+                mappingMaxDisplayQty: (m as any).ebayMaxDisplayQty ?? null,
+                requestedStock: preserveMasterCatalog ? targetChannelStock : undefined,
+              });
+              const ebayTargetQty = m.syncInventory !== false ? ebayAdjustAlloc.pushQuantity : chProd.inventoryQuantity;
               const updateResult = await InventoryController.updateEbayWithEndedRecovery({
                 host,
                 token,
@@ -724,7 +1032,7 @@ export class InventoryController {
                 channelProdId: chProd._id,
                 sku: chProd.sku,
                 listingId: existingListingId,
-                quantity: m.syncInventory !== false ? resolvedStockForStore : chProd.inventoryQuantity,
+                quantity: ebayTargetQty,
                 price: m.syncPrice !== false ? Math.max(0.99, finalPrice) : chProd.price,
                 marketplaceId,
                 currency,
@@ -738,7 +1046,7 @@ export class InventoryController {
                 await ChannelProduct.findByIdAndUpdate(chProd._id, {
                   $set: {
                     status: ChannelProductStatus.ACTIVE,
-                    ...(m.syncInventory !== false ? { inventoryQuantity: resolvedStockForStore } : {}),
+                    ...(m.syncInventory !== false ? { inventoryQuantity: ebayTargetQty } : {}),
                     ...(m.syncPrice !== false ? { price: Math.max(0.99, finalPrice) } : {}),
                     syncStatus: SyncStatus.SYNCED,
                     lastSyncedAt: new Date(),
@@ -751,13 +1059,13 @@ export class InventoryController {
                     lastPricingSnapshot: {
                       ...adjustPricingSnapshot,
                       markupPercent: adjustFeePct,
-                      stock: m.syncInventory !== false ? resolvedStockForStore : chProd.inventoryQuantity,
+                      stock: m.syncInventory !== false ? ebayTargetQty : chProd.inventoryQuantity,
                       finalStorePrice: m.syncPrice !== false ? Math.max(0.99, finalPrice) : chProd.price,
                     },
                   },
                   $unset: { unmappedAt: 1, unmappedReason: 1 },
                 });
-                logger.info(`Auto-propagated inventory & price to eBay for SKU ${chProd.sku} (stock: ${resolvedStockForStore}, price: ${finalPrice})`);
+                logger.info(`Auto-propagated inventory & price to eBay for SKU ${chProd.sku} (stock: ${ebayTargetQty}, price: ${finalPrice})`);
               } else {
                 propagatedFailCount++;
                 await ChannelProduct.findByIdAndUpdate(chProd._id, {
@@ -897,6 +1205,8 @@ export class InventoryController {
       const canonicalProduct = await CanonicalProduct.findById(variant.canonicalProductId);
       const results: any[] = [];
 
+      const orgForSync: any = await Organization.findById(req.tenantId).select('settings').lean();
+
       for (const ch of channels) {
         const {
           channelConnectionId,
@@ -913,6 +1223,8 @@ export class InventoryController {
           vatRate,
           updateMasterCatalog,
           relistIfEnded,
+          maxDisplayQty,
+          ebayMaxDisplayQty,
         } = ch;
         const conn = await ChannelConnection.findOne({
           _id: channelConnectionId,
@@ -926,7 +1238,7 @@ export class InventoryController {
           channelConnectionId: conn._id,
         })
           .sort({ status: 1, updatedAt: -1 })
-          .select('priceModifier lastPricingSnapshot')
+          .select('priceModifier lastPricingSnapshot ebayMaxDisplayQty')
           .lean();
         const priorSnapshot = existingMappingForFee?.lastPricingSnapshot;
 
@@ -1141,6 +1453,24 @@ export class InventoryController {
               (channelProd.externalProductId && /^\d+$/.test(channelProd.externalProductId) ? channelProd.externalProductId : undefined) ||
               channelProd.rawPayload?.listingId;
             const targetSku = channelProd.sku || variant.sku;
+            const rawMaxDisplayInput = maxDisplayQty !== undefined ? maxDisplayQty : ebayMaxDisplayQty;
+            const nextEbayMaxDisplayQty =
+              rawMaxDisplayInput !== undefined
+                ? (rawMaxDisplayInput === null || rawMaxDisplayInput === '' || Number(rawMaxDisplayInput) <= 0
+                    ? null
+                    : Math.floor(Number(rawMaxDisplayInput)))
+                : ((mapping as any).ebayMaxDisplayQty ?? null);
+
+            const ebayAlloc = resolveEbayStockAllocation({
+              trackedStock: item.trackedStock,
+              reservedStock: item.reservedStock,
+              itemSafetyStock: item.safetyStock,
+              orgSettings: orgForSync?.settings,
+              connectionConfig: conn.config,
+              mappingMaxDisplayQty: nextEbayMaxDisplayQty,
+              requestedStock: targetStock,
+            });
+            const ebayTargetStock = ebayAlloc.pushQuantity;
 
             // Push ONLY stock and final price; auto-swaps to live Seller Hub ItemID for SKU, and relists ONLY if relistIfEnded is true
             const updateResult = await InventoryController.updateEbayWithEndedRecovery({
@@ -1151,7 +1481,7 @@ export class InventoryController {
               channelProdId: channelProd._id,
               sku: targetSku,
               listingId: existingListingId,
-              quantity: targetStock,
+              quantity: ebayTargetStock,
               price: targetPrice,
               marketplaceId,
               currency,
@@ -1177,7 +1507,7 @@ export class InventoryController {
             }
             channelProd.status = ChannelProductStatus.ACTIVE;
             channelProd.price = targetPrice;
-            channelProd.inventoryQuantity = targetStock;
+            channelProd.inventoryQuantity = ebayTargetStock;
             channelProd.syncStatus = SyncStatus.SYNCED;
             channelProd.lastSyncedAt = new Date();
             channelProd.rawPayload = {
@@ -1194,7 +1524,11 @@ export class InventoryController {
             mapping.syncPrice = true;
             mapping.syncInventory = true;
             mapping.priceModifier = { type: 'PERCENTAGE', value: currentFee };
-            mapping.lastPricingSnapshot = channelSnapshot;
+            (mapping as any).ebayMaxDisplayQty = nextEbayMaxDisplayQty;
+            mapping.lastPricingSnapshot = {
+              ...channelSnapshot,
+              stock: ebayTargetStock,
+            };
             mapping.updatedAt = new Date();
             mapping.unmappedAt = undefined;
             mapping.unmappedReason = undefined;
@@ -1213,7 +1547,11 @@ export class InventoryController {
               channelType: conn.channelType,
               status: 'SYNCED',
               price: targetPrice,
-              stock: targetStock,
+              stock: ebayTargetStock,
+              clampedByOversell: ebayAlloc.clampedByOversell,
+              clampedByDripFeed: ebayAlloc.clampedByDripFeed,
+              safetyBufferApplied: ebayAlloc.safetyBufferApplied,
+              maxDisplayQty: nextEbayMaxDisplayQty,
               listingId,
               platformStock: item.trackedStock,
               platformStockUpdated,

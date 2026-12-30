@@ -25,6 +25,22 @@ import {
 import { MappingConfidence } from '@multichannel/shared';
 import { useCurrency } from '@/lib/currency';
 
+const decodeHtmlText = (input?: string): string => {
+  let out = String(input || '');
+  for (let i = 0; i < 3; i++) {
+    const next = out
+      .replace(/&amp;/gi, '&')
+      .replace(/&quot;/gi, '"')
+      .replace(/&#39;|&apos;/gi, "'")
+      .replace(/&lt;/gi, '<')
+      .replace(/&gt;/gi, '>')
+      .replace(/&#(\d+);/g, (_m, dec) => String.fromCharCode(Number(dec)));
+    if (next === out) break;
+    out = next;
+  }
+  return out;
+};
+
 export function MappingsView({ channelId }: { channelId?: string }) {
   const queryClient = useQueryClient();
   const { format } = useCurrency();
@@ -406,24 +422,24 @@ export function MappingsView({ channelId }: { channelId?: string }) {
             <div className="text-xs text-slate-300 space-y-1">
               <span className="font-bold text-white text-sm block">How Product Mapping & Suggestions Work:</span>
               <p className="text-slate-400 leading-relaxed">
-                <strong className="text-white">Suggestions</strong> are external listings detected from your connected Shopify store that need to be linked to your platform's master catalog. The platform analyzes your catalog and suggests matches:
+                <strong className="text-white">Suggestions</strong> are external listings detected from your connected stores (Shopify, eBay, or Custom Store) that need to be linked to your platform&apos;s master catalog. The platform analyzes your catalog and suggests matches:
               </p>
               <div className="grid grid-cols-1 md:grid-cols-3 gap-2 pt-1 font-mono text-[11px]">
                 <div className="bg-slate-800/60 p-2 rounded-lg border border-slate-700/60">
                   <span className="text-emerald-400 font-bold block mb-0.5">1. EXACT SKU</span>
-                  Shopify variant SKU exactly equals Master product SKU. (Recommended)
+                  Store variant SKU / Custom Label matches Master product SKU. (Recommended)
                 </div>
                 <div className="bg-slate-800/60 p-2 rounded-lg border border-slate-700/60">
                   <span className="text-blue-400 font-bold block mb-0.5">2. EXACT BARCODE</span>
-                  Shopify UPC/barcode matches Master barcode.
+                  Store UPC/EAN/barcode matches Master barcode.
                 </div>
                 <div className="bg-slate-800/60 p-2 rounded-lg border border-slate-700/60">
                   <span className="text-purple-400 font-bold block mb-0.5">3. TITLE MATCH</span>
-                  Product title exactly matches Master title.
+                  Product title closely matches Master catalog title.
                 </div>
               </div>
               <p className="text-slate-400 text-[11px] pt-1">
-                Once mapped, stock changes and price updates are automatically mirrored between the platform and Shopify.
+                Once mapped, stock changes and price updates push cleanly between the platform and each connected store.
               </p>
             </div>
           </div>
@@ -514,7 +530,7 @@ export function MappingsView({ channelId }: { channelId?: string }) {
                     <tr key={m._id} className="hover:bg-slate-800/40 transition">
                       <td className="py-3.5 px-4">
                         <div className="font-semibold text-slate-200">
-                          {m.channelProductId?.title || 'External Listing'}
+                          {decodeHtmlText(m.channelProductId?.title) || 'External Listing'}
                         </div>
                         <div className="flex items-center gap-2 mt-0.5">
                           <span className="text-[10px] font-mono text-slate-400">
@@ -548,7 +564,7 @@ export function MappingsView({ channelId }: { channelId?: string }) {
                           {m.canonicalVariantId?.sku}
                         </div>
                         <span className="text-[10px] text-slate-400">
-                          {m.canonicalVariantId?.title}
+                          {decodeHtmlText(m.canonicalVariantId?.title)}
                         </span>
                       </td>
                       <td className="py-3.5 px-4 text-center">
@@ -712,7 +728,7 @@ export function MappingsView({ channelId }: { channelId?: string }) {
                       </span>
                     </div>
                     <div className="text-sm font-semibold text-slate-200">
-                      {item.channelProduct.title}
+                      {decodeHtmlText(item.channelProduct.title)}
                     </div>
                     <div className="mt-1 flex items-center gap-3 text-xs text-slate-400 font-mono">
                       <span>SKU: {item.channelProduct.sku || 'N/A'}</span>
@@ -748,7 +764,7 @@ export function MappingsView({ channelId }: { channelId?: string }) {
                       Matches Master Variant
                     </span>
                     <div className="text-xs font-semibold text-white">
-                      {item.suggestedVariant.title || item.suggestedProduct?.title}
+                      {decodeHtmlText(item.suggestedVariant.title || item.suggestedProduct?.title)}
                     </div>
                     <div className="mt-1 text-xs font-mono text-slate-400 flex items-center gap-2">
                       <span className="text-brand-400 font-bold">{item.suggestedVariant.sku}</span>

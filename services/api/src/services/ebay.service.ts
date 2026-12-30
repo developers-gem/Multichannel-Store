@@ -9,6 +9,7 @@ import {
   InventoryItem,
   ChannelProduct,
   ProductMapping,
+  OrderLine,
 } from '../database/models';
 import {
   ChannelStatus,
@@ -20,6 +21,7 @@ import {
   ProductStatus,
 } from '@multichannel/shared';
 import { EbayIngestionService } from './ebay-ingestion.service';
+import { buildStableVariationSku, formatCleanVariationTitle, decodeHtmlEntities as decodeSharedHtmlEntities } from '../utils/listing-summary';
 
 export interface EbayCredentials {
   host: string;
@@ -508,16 +510,7 @@ export class EbayService {
    * Decode common HTML / XML entities returned inside eBay policy error messages
    */
   static decodeHtmlEntities(input: string): string {
-    if (!input) return '';
-    return String(input)
-      .replace(/&#(\d+);/g, (_, dec) => String.fromCharCode(Number(dec)))
-      .replace(/&#x([0-9a-fA-F]+);/g, (_, hex) => String.fromCharCode(parseInt(hex, 16)))
-      .replace(/&apos;/gi, "'")
-      .replace(/&quot;/gi, '"')
-      .replace(/&lt;/gi, '<')
-      .replace(/&gt;/gi, '>')
-      .replace(/&nbsp;/gi, ' ')
-      .replace(/&amp;/gi, '&');
+    return decodeSharedHtmlEntities(input);
   }
 
   /**
@@ -1315,7 +1308,10 @@ export class EbayService {
           break;
         }
 
-        const totalPagesMatch = xml.match(/<TotalNumberOfPages>(\d+)<\/TotalNumberOfPages>/i);
+        const activeSectionMatch = xml.match(/<ActiveList>([\s\S]*?)<\/ActiveList>/i);
+        const activeXml = activeSectionMatch ? activeSectionMatch[1] : xml;
+
+        const totalPagesMatch = activeXml.match(/<TotalNumberOfPages>(\d+)<\/TotalNumberOfPages>/i) || xml.match(/<TotalNumberOfPages>(\d+)<\/TotalNumberOfPages>/i);
         if (totalPagesMatch) {
           totalPages = Math.max(1, parseInt(totalPagesMatch[1], 10) || 1);
         }
@@ -1324,7 +1320,7 @@ export class EbayService {
         let match;
         let pageItemCount = 0;
 
-        while ((match = itemRegex.exec(xml)) !== null) {
+        while ((match = itemRegex.exec(activeXml)) !== null) {
           pageItemCount++;
           const itemXml = match[1];
 
@@ -1333,10 +1329,15 @@ export class EbayService {
             return m ? m[1].trim() : '';
           };
 
+          const listingStatus = getItemTag('ListingStatus');
+          if (listingStatus && listingStatus.toLowerCase() !== 'active') {
+            continue;
+          }
+
           const listingId = getItemTag('ItemID');
           if (!listingId) continue;
 
-          const title = getItemTag('Title') || `eBay Item ${listingId}`;
+          const title = this.decodeHtmlEntities(getItemTag('Title') || `eBay Item ${listingId}`);
           let sku = getItemTag('SKU');
           if (!sku) {
             sku = `EBAY-${listingId}`;
@@ -1393,20 +1394,42 @@ export class EbayService {
                 const m = vXml.match(new RegExp(`<${tag}[^>]*>([\\s\\S]*?)<\\/${tag}>`, 'i'));
                 return m ? m[1].trim() : '';
               };
-              let vSku = getVTag('SKU');
-              if (!vSku) {
-                vSku = `${sku}-VAR-${parsedVariations + 1}`;
+              const variationSpecifics: Record<string, string> = {};
+              const nvlRegex = /<NameValueList>([\s\S]*?)<\/NameValueList>/gi;
+              let nvlMatch;
+              while ((nvlMatch = nvlRegex.exec(vXml)) !== null) {
+                const nameM = nvlMatch[1].match(/<Name[^>]*>([\s\S]*?)<\/Name>/i);
+                const valM = nvlMatch[1].match(/<Value[^>]*>([\s\S]*?)<\/Value>/i);
+                if (nameM && valM) {
+                  variationSpecifics[this.decodeHtmlEntities(nameM[1].trim())] = this.decodeHtmlEntities(valM[1].trim());
+                }
               }
+              const vTitleSuffix = this.decodeHtmlEntities(getVTag('VariationTitle') || '');
+              const vSku = buildStableVariationSku({
+                parentSku: sku,
+                explicitSku: getVTag('SKU'),
+                variationTitle: vTitleSuffix,
+                variationSpecifics,
+                index: parsedVariations + 1,
+              });
               const vPrice = parseFloat(getVTag('StartPrice')) || price;
               const vTotalQty = parseInt(getVTag('Quantity'), 10) || 0;
               const vSoldQty = parseInt(getVTag('QuantitySold'), 10) || 0;
               const vQuantity = Math.max(0, vTotalQty - vSoldQty);
-              const vTitleSuffix = getVTag('VariationTitle') || '';
-              const vTitle = vTitleSuffix ? `${title} - ${vTitleSuffix}` : `${title} (${vSku})`;
+              const vTitle = formatCleanVariationTitle({
+                parentTitle: title,
+                variationTitle: vTitleSuffix,
+                variationSpecifics,
+                sku: vSku,
+              });
 
               items.push({
                 sku: vSku,
                 title: vTitle,
+                parentTitle: title,
+                isVariation: true,
+                variationTitle: vTitleSuffix,
+                variationSpecifics,
                 description: title,
                 price: vPrice,
                 currency: itemCurrency,
@@ -1421,6 +1444,10 @@ export class EbayService {
                   itemId: listingId,
                   sku: vSku,
                   title: vTitle,
+                  parentTitle: title,
+                  isVariation: true,
+                  variationTitle: vTitleSuffix,
+                  variationSpecifics,
                   price: vPrice,
                   quantity: vQuantity,
                   images,
@@ -1483,6 +1510,7 @@ export class EbayService {
       price?: number;
       siteId?: string;
       currency?: string;
+      variationSpecifics?: Record<string, string>;
     }
   ): Promise<{ success: boolean; isEnded?: boolean; error?: string }> {
     const isSandbox = host.includes('sandbox');
@@ -1490,11 +1518,18 @@ export class EbayService {
       ? 'https://api.sandbox.ebay.com/ws/api.dll'
       : 'https://api.ebay.com/ws/api.dll';
 
-    const { listingId, sku, quantity, price, siteId = '3', currency } = params;
+    const { listingId, sku, quantity, price, siteId = '3', currency, variationSpecifics } = params;
     if (!listingId && !sku) return { success: false, error: 'Missing listingId or sku' };
 
     const resolvedCurrency = currency || (siteId === '3' ? 'GBP' : (siteId === '77' ? 'EUR' : 'USD'));
     const isNumericItemId = Boolean(listingId && /^\d+$/.test(listingId.trim()));
+    const escapeXmlVal = (val: string) =>
+      String(val || '')
+        .replace(/&/g, '&amp;')
+        .replace(/</g, '&lt;')
+        .replace(/>/g, '&gt;')
+        .replace(/"/g, '&quot;')
+        .replace(/'/g, '&apos;');
 
     const sendReviseRequest = async (includeBothIds: boolean): Promise<{ success: boolean; isEnded?: boolean; error?: string; errCode?: string }> => {
       let itemXml = '<InventoryStatus>';
@@ -1566,6 +1601,69 @@ export class EbayService {
       // Multi-variation listings require both ItemID and SKU; retry with both if Trading API asks for SKU/variation
       if (!result.success && !result.isEnded && isNumericItemId && sku && /sku|variation/i.test(result.error || '')) {
         result = await sendReviseRequest(true);
+      }
+
+      // If ReviseInventoryStatus fails on a multi-variation listing whose variation lacks a Seller Hub <SKU>
+      // (only VariationSpecifics exist), update ONLY that single variation's price & quantity via ReviseFixedPriceItem.
+      if (
+        !result.success &&
+        !result.isEnded &&
+        isNumericItemId &&
+        variationSpecifics &&
+        Object.keys(variationSpecifics).length > 0
+      ) {
+        const specEntries = Object.entries(variationSpecifics).filter(([k, v]) => k && v);
+        if (specEntries.length > 0) {
+          const specXml = specEntries
+            .map(
+              ([k, v]) =>
+                `<NameValueList><Name>${escapeXmlVal(k)}</Name><Value>${escapeXmlVal(v)}</Value></NameValueList>`
+            )
+            .join('');
+          let varBody = `<VariationSpecifics>${specXml}</VariationSpecifics>`;
+          if (typeof quantity === 'number') {
+            varBody += `<Quantity>${Math.max(0, quantity)}</Quantity>`;
+          }
+          if (typeof price === 'number' && price > 0) {
+            varBody += `<StartPrice currencyID="${resolvedCurrency}">${price.toFixed(2)}</StartPrice>`;
+          }
+          const varXmlReq = `<?xml version="1.0" encoding="utf-8"?>
+<ReviseFixedPriceItemRequest xmlns="urn:ebay:apis:eBLBaseComponents">
+  <Item>
+    <ItemID>${listingId!.trim()}</ItemID>
+    <Variations>
+      <Variation>${varBody}</Variation>
+    </Variations>
+  </Item>
+</ReviseFixedPriceItemRequest>`;
+          const varResp = await axios.post(endpoint, varXmlReq, {
+            headers: {
+              'X-EBAY-API-CALL-NAME': 'ReviseFixedPriceItem',
+              'X-EBAY-API-COMPATIBILITY-LEVEL': '967',
+              'X-EBAY-API-SITEID': siteId,
+              'X-EBAY-API-IAF-TOKEN': token.trim(),
+              'Content-Type': 'text/xml; charset=utf-8',
+            },
+            timeout: 20000,
+          });
+          const varXml = varResp.data;
+          if (typeof varXml === 'string' && (varXml.includes('<Ack>Success</Ack>') || varXml.includes('<Ack>Warning</Ack>'))) {
+            logger.info(`[eBay Trading API] Revised multi-variation stock & price via VariationSpecifics (ItemID: ${listingId}, Qty: ${quantity}, Price: ${price} ${resolvedCurrency})`);
+            return { success: true };
+          }
+          if (typeof varXml === 'string') {
+            const m = varXml.match(/<LongMessage>(.*?)<\/LongMessage>/i) || varXml.match(/<ShortMessage>(.*?)<\/ShortMessage>/i);
+            const c = varXml.match(/<ErrorCode>(.*?)<\/ErrorCode>/i);
+            const vErr = m ? this.decodeHtmlEntities(m[1]) : result.error;
+            const vCode = c ? c[1].trim() : '';
+            const vIsEnded =
+              vCode === '291' ||
+              vCode === '1047' ||
+              vCode === '17' ||
+              /not allowed to revise an ended item|listing is not active|\bended\b/i.test(vErr || '');
+            result = { success: false, isEnded: vIsEnded, error: vErr, errCode: vCode };
+          }
+        }
       }
 
       if (result.success) {
@@ -1813,9 +1911,10 @@ export class EbayService {
       marketplaceId?: string;
       siteId?: string;
       currency?: string;
+      variationSpecifics?: Record<string, string>;
     }
   ): Promise<{ success: boolean; listingId?: string; isEnded?: boolean; error?: string }> {
-    const { sku, listingId, quantity, price, marketplaceId = 'EBAY_GB', siteId, currency } = params;
+    const { sku, listingId, quantity, price, marketplaceId = 'EBAY_GB', siteId, currency, variationSpecifics } = params;
     const resolved = this.resolveMarketplace(marketplaceId);
     const activeSiteId = siteId || resolved.siteId;
     const activeCurrency = currency || resolved.currency;
@@ -1833,6 +1932,7 @@ export class EbayService {
           price: effectivePrice,
           siteId: activeSiteId,
           currency: activeCurrency,
+          variationSpecifics,
         });
 
         if (revised.success) {
@@ -2120,16 +2220,27 @@ export class EbayService {
       try {
         const tradResult = await this.fetchActiveListingsFromTradingApiWithStatus(host, token, connectionOrMarketplace);
         tradingFetchFailed = tradResult.hadError;
+        let varFallbackCounter = 0;
         for (const tItem of tradResult.items) {
           const tSku = (tItem.sku || '').trim().toUpperCase();
           const tListingId = (tItem.listingId || '').trim();
+          const tPairKey = tListingId && tSku ? `${tListingId}::${tSku}` : '';
 
           let matchedKey: string | undefined;
-          if (tSku && itemsMap.has(tSku)) {
-            matchedKey = tSku;
-          } else {
+          if (tPairKey && itemsMap.has(tPairKey)) {
+            matchedKey = tPairKey;
+          } else if (tSku && itemsMap.has(tSku)) {
+            const candidate = itemsMap.get(tSku)!;
+            const candidateListing = String(candidate.listingId || '').trim();
+            // Only reuse a bare SKU entry when it belongs to the same listing (or an unlinked REST item),
+            // never colliding distinct active Seller Hub listings sharing the same SKU (e.g. 6ZD17AE#LS1).
+            if (!candidate.inTradingActiveList && (!candidateListing || !tListingId || candidateListing === tListingId)) {
+              matchedKey = tSku;
+            }
+          }
+          if (!matchedKey && !tItem.isVariation && tListingId) {
             for (const [k, existing] of itemsMap.entries()) {
-              if (existing.listingId && existing.listingId === tListingId) {
+              if (!existing.inTradingActiveList && !existing.isVariation && existing.listingId && existing.listingId === tListingId) {
                 matchedKey = k;
                 break;
               }
@@ -2143,13 +2254,24 @@ export class EbayService {
             existing.listingId = tListingId || existing.listingId;
             existing.isPublished = true;
             existing.offerStatus = 'PUBLISHED';
-            if (tItem.price > 0 && existing.price === 0) existing.price = tItem.price;
-            if (typeof tItem.quantity === 'number' && (!existing.offerId || existing.quantity === 0)) {
+            if (tItem.isVariation) existing.isVariation = true;
+            if (tItem.parentTitle) existing.parentTitle = tItem.parentTitle;
+            if (tItem.variationTitle) existing.variationTitle = tItem.variationTitle;
+            if (tItem.variationSpecifics) existing.variationSpecifics = tItem.variationSpecifics;
+            if (tItem.title) existing.title = tItem.title;
+            if (tItem.price > 0) {
+              existing.price = tItem.price;
+              existing.currency = tItem.currency || existing.currency;
+            }
+            if (typeof tItem.quantity === 'number') {
               existing.quantity = tItem.quantity;
             }
             if (existing.images.length === 0 && tItem.images.length > 0) existing.images = tItem.images;
           } else {
-            const mapKey = tSku || `ITEM-${tListingId}`;
+            let mapKey = tPairKey || tSku || (tItem.isVariation ? `ITEM-${tListingId}-VAR-${++varFallbackCounter}` : `ITEM-${tListingId}`);
+            if (itemsMap.has(mapKey)) {
+              mapKey = `${mapKey}-VAR-${++varFallbackCounter}`;
+            }
             matchedKeys.add(mapKey);
             itemsMap.set(mapKey, {
               ...tItem,
@@ -2174,11 +2296,81 @@ export class EbayService {
         logger.warn(`Could not enrich active eBay listings from Trading API: ${tradErr.message}`);
       }
 
-      const hadError = invFetchFailed || (offerFetchFailed && tradingFetchFailed) || (tradingFetchFailed && itemsMap.size === 0);
+      // Trading API ActiveList is authoritative for what is actually listed on Seller Hub;
+      // if it fails, treat fetch as errored so non-listed REST inventory/offers are never imported as active.
+      const hadError = invFetchFailed || tradingFetchFailed || (offerFetchFailed && itemsMap.size === 0);
       return { items: Array.from(itemsMap.values()), hadError };
     } catch (err: any) {
       logger.warn(`Could not fetch eBay inventory items: ${err.message}`);
       return { items: Array.from(itemsMap.values()), hadError: true };
+    }
+  }
+
+  /**
+   * Look up full details of an active eBay listing by numeric ItemID or SKU from live Seller Hub ActiveList
+   * (with REST inventory/offer fallback). Read-only: never creates or mutates listings on eBay.
+   */
+  static async findActiveItemDetails(
+    host: string,
+    token: string,
+    params: {
+      listingId?: string;
+      sku?: string;
+      connectionOrMarketplace?: any;
+    }
+  ): Promise<any | null> {
+    const cleanListingId = String(params.listingId || '').trim();
+    const cleanSku = (params.sku || '').toUpperCase().trim();
+    if (!cleanListingId && !cleanSku) return null;
+
+    const matchItem = (candidates: any[]) => {
+      for (const item of candidates) {
+        if (item.inTradingActiveList === false) continue;
+        const isLive = Boolean(
+          item.isPublished === true ||
+          item.offerStatus === 'PUBLISHED' ||
+          !['UNPUBLISHED', 'ENDED', 'INACTIVE', 'OUT_OF_STOCK'].includes(String(item.offerStatus || '').toUpperCase())
+        );
+        if (!isLive) continue;
+        const itemListingId = String(item.listingId || '').trim();
+        const itemSku = (item.sku || '').toUpperCase().trim();
+        if (cleanListingId && itemListingId === cleanListingId) {
+          if (!cleanSku || itemSku === cleanSku) return item;
+        }
+      }
+      for (const item of candidates) {
+        if (item.inTradingActiveList === false) continue;
+        const isLive = Boolean(
+          item.isPublished === true ||
+          item.offerStatus === 'PUBLISHED' ||
+          !['UNPUBLISHED', 'ENDED', 'INACTIVE', 'OUT_OF_STOCK'].includes(String(item.offerStatus || '').toUpperCase())
+        );
+        if (!isLive) continue;
+        const itemListingId = String(item.listingId || '').trim();
+        const itemSku = (item.sku || '').toUpperCase().trim();
+        if ((cleanSku && itemSku === cleanSku) || (cleanListingId && itemListingId === cleanListingId)) {
+          return item;
+        }
+      }
+      return null;
+    };
+
+    try {
+      const tradResult = await this.fetchActiveListingsFromTradingApiWithStatus(
+        host,
+        token,
+        params.connectionOrMarketplace
+      );
+      if (!tradResult.hadError && tradResult.items.length > 0) {
+        const hit = matchItem(tradResult.items);
+        if (hit) return hit;
+      }
+
+      const { items } = await this.getInventoryItemsWithStatus(host, token, 100, params.connectionOrMarketplace);
+      return matchItem(items);
+    } catch (err: any) {
+      logger.warn(`Could not look up active eBay item (${cleanListingId || cleanSku}): ${err.message}`);
+      return null;
     }
   }
 
@@ -2579,6 +2771,7 @@ export class EbayService {
 
     const activeSkus = new Set<string>();
     const activeListingIds = new Set<string>();
+    const activePairs = new Set<string>();
     for (const ap of activeProds) {
       const apSku = (ap.sku || '').toUpperCase().trim();
       const apProdId = String(ap.externalProductId || '').trim();
@@ -2586,6 +2779,8 @@ export class EbayService {
       if (apSku) activeSkus.add(apSku);
       if (apProdId) activeListingIds.add(apProdId);
       if (apListId) activeListingIds.add(apListId);
+      if (apSku && apProdId) activePairs.add(`${apProdId}:${apSku}`);
+      if (apSku && apListId) activePairs.add(`${apListId}:${apSku}`);
     }
 
     const endedSkus = new Set<string>();
@@ -2597,11 +2792,19 @@ export class EbayService {
       const epProdId = String(ep.externalProductId || '').trim();
       const epListId = String(ep.externalListingId || '').trim();
       const epVarId = String(ep.externalVariantId || '').toUpperCase().trim();
-      if (epSku && !activeSkus.has(epSku)) endedSkus.add(epSku);
-      if (epProdId && epVarId && !activeSkus.has(epVarId) && !activeListingIds.has(epProdId)) {
+      if (!epProdId && !epListId && epSku && !activeSkus.has(epSku)) {
+        endedSkus.add(epSku);
+      }
+      if (epProdId && epSku && !activePairs.has(`${epProdId}:${epSku}`) && !activeListingIds.has(epProdId)) {
+        endedVariantPairs.add(`${epProdId}:${epSku}`);
+      }
+      if (epProdId && epVarId && !activePairs.has(`${epProdId}:${epVarId}`) && !activeListingIds.has(epProdId)) {
         endedVariantPairs.add(`${epProdId}:${epVarId}`);
       }
-      if (epListId && epVarId && !activeSkus.has(epVarId) && !activeListingIds.has(epListId)) {
+      if (epListId && epSku && !activePairs.has(`${epListId}:${epSku}`) && !activeListingIds.has(epListId)) {
+        endedVariantPairs.add(`${epListId}:${epSku}`);
+      }
+      if (epListId && epVarId && !activePairs.has(`${epListId}:${epVarId}`) && !activeListingIds.has(epListId)) {
         endedVariantPairs.add(`${epListId}:${epVarId}`);
       }
       if (epProdId && (!epVarId || epVarId === epProdId.toUpperCase()) && !activeListingIds.has(epProdId)) {
@@ -2617,11 +2820,11 @@ export class EbayService {
     }
 
     return (cleanSku: string, listingId: string) => {
-      if ((cleanSku && activeSkus.has(cleanSku)) || (listingId && activeListingIds.has(listingId))) {
+      if (listingId ? activeListingIds.has(listingId) : (cleanSku && activeSkus.has(cleanSku))) {
         return false;
       }
       return Boolean(
-        (cleanSku && endedSkus.has(cleanSku)) ||
+        (!listingId && cleanSku && endedSkus.has(cleanSku)) ||
           (listingId && cleanSku && endedVariantPairs.has(`${listingId}:${cleanSku}`)) ||
           (listingId && endedListingIds.has(listingId))
       );
@@ -2667,9 +2870,12 @@ export class EbayService {
         const listingId = String(item.listingId || '').trim();
         const cleanSku = (rawSku || (listingId ? `EBAY-${listingId}` : '')).toUpperCase().trim();
         const isLiveActive = Boolean(
-          item.isPublished === true ||
-          item.offerStatus === 'PUBLISHED' ||
-          (listingId.length > 0 && !['UNPUBLISHED', 'ENDED', 'INACTIVE', 'OUT_OF_STOCK'].includes(String(item.offerStatus || '').toUpperCase()))
+          item.inTradingActiveList !== false &&
+          (
+            item.isPublished === true ||
+            item.offerStatus === 'PUBLISHED' ||
+            (listingId.length > 0 && !['UNPUBLISHED', 'ENDED', 'INACTIVE', 'OUT_OF_STOCK'].includes(String(item.offerStatus || '').toUpperCase()))
+          )
         );
 
         // Never resurrect an item that has an ENDED tombstone in our DB,
@@ -2766,6 +2972,48 @@ export class EbayService {
             logger.info(`[eBay Sync] Reconciled ended listing on eBay: SKU ${prod.sku} (ItemID: ${prodListingId}) marked ENDED and UNMAPPED`);
           }
         }
+
+        // Reconcile any lingering MAPPED ProductMappings pointing to non-ACTIVE/missing ChannelProducts
+        const mappedForConn = await ProductMapping.find({
+          organizationId,
+          channelConnectionId: connection._id,
+          status: MappingStatus.MAPPED,
+        })
+          .select('_id channelProductId')
+          .lean();
+        if (mappedForConn.length > 0) {
+          const cpIds = mappedForConn.map((m: any) => m.channelProductId).filter(Boolean);
+          const activeCpDocs = await ChannelProduct.find({
+            _id: { $in: cpIds },
+            status: ChannelProductStatus.ACTIVE,
+          })
+            .select('_id')
+            .lean();
+          const activeCpSet = new Set(activeCpDocs.map((c: any) => String(c._id)));
+          const staleMappingIds = mappedForConn
+            .filter((m: any) => !m.channelProductId || !activeCpSet.has(String(m.channelProductId)))
+            .map((m: any) => m._id);
+          if (staleMappingIds.length > 0) {
+            await ProductMapping.updateMany(
+              { _id: { $in: staleMappingIds } },
+              {
+                $set: {
+                  status: MappingStatus.UNMAPPED,
+                  unmappedAt: new Date(),
+                  unmappedReason: 'Stale mapping reconciled: listing not active on eBay',
+                },
+              }
+            );
+          }
+        }
+
+        await this.removeStaleEbayImportedCanonicalProducts({
+          organizationId,
+          channelConnectionId: connection._id,
+          activeSkus,
+          activeListingIds,
+          respectGraceWindow: true,
+        });
       } catch (recErr: any) {
         logger.warn(`Could not complete ended listings reconciliation: ${recErr.message}`);
       }
@@ -2776,6 +3024,153 @@ export class EbayService {
     }).catch(() => { });
 
     return { totalItems: items.length, syncedCount, endedCount };
+  }
+
+  /**
+   * Remove stale eBay-imported CanonicalProducts that are no longer listed on the live eBay store
+   * (zero remaining MAPPED channels and zero OrderLine references), while preserving manually-created
+   * Master Catalog products and ENDED ChannelProduct tombstones.
+   */
+  static async removeStaleEbayImportedCanonicalProducts(params: {
+    organizationId: any;
+    channelConnectionId: any;
+    activeSkus: Set<string>;
+    activeListingIds: Set<string>;
+    respectGraceWindow?: boolean;
+  }): Promise<number> {
+    const {
+      organizationId,
+      channelConnectionId,
+      activeSkus,
+      activeListingIds,
+      respectGraceWindow = false,
+    } = params;
+
+    const deadChannelProds = await ChannelProduct.find({
+      organizationId,
+      channelConnectionId,
+      channelType: ChannelType.EBAY,
+      status: {
+        $in: [
+          ChannelProductStatus.ENDED,
+          ChannelProductStatus.UNPUBLISHED,
+          ChannelProductStatus.ERROR,
+        ],
+      },
+    }).lean();
+
+    if (deadChannelProds.length === 0) return 0;
+
+    const nowMs = Date.now();
+    const graceWindowMs = 3 * 60 * 1000;
+    const confirmedDeadIds: any[] = [];
+    const confirmedDeadSkus = new Set<string>();
+
+    for (const cp of deadChannelProds as any[]) {
+      const cpSku = (cp.sku || '').toUpperCase().trim();
+      const cpListingId = String(cp.externalListingId || cp.externalProductId || '').trim();
+      if (cpListingId ? activeListingIds.has(cpListingId) : (cpSku && activeSkus.has(cpSku))) {
+        continue;
+      }
+      if (respectGraceWindow && cp.lastSyncedAt && nowMs - new Date(cp.lastSyncedAt).getTime() < graceWindowMs) {
+        continue;
+      }
+      confirmedDeadIds.push(cp._id);
+      if (cpSku) confirmedDeadSkus.add(cpSku);
+    }
+
+    if (confirmedDeadIds.length === 0) return 0;
+
+    // Ensure no stale MAPPED pointers remain attached to confirmed dead ChannelProducts
+    await ProductMapping.updateMany(
+      {
+        organizationId,
+        channelConnectionId,
+        channelProductId: { $in: confirmedDeadIds },
+        status: MappingStatus.MAPPED,
+      },
+      {
+        $set: {
+          status: MappingStatus.UNMAPPED,
+          unmappedAt: new Date(),
+          unmappedReason: 'Listing ended or removed from eBay store',
+        },
+      }
+    );
+
+    const deadMappings = await ProductMapping.find({
+      organizationId,
+      channelConnectionId,
+      channelProductId: { $in: confirmedDeadIds },
+    })
+      .select('canonicalProductId')
+      .lean();
+
+    const candidateProdIds = new Set<string>(
+      deadMappings.map((m: any) => String(m.canonicalProductId)).filter(Boolean)
+    );
+
+    if (confirmedDeadSkus.size > 0) {
+      const matchingVars = await ProductVariant.find({
+        organizationId,
+        sku: { $in: Array.from(confirmedDeadSkus) },
+      })
+        .select('canonicalProductId')
+        .lean();
+      for (const v of matchingVars as any[]) {
+        if (v.canonicalProductId) candidateProdIds.add(String(v.canonicalProductId));
+      }
+    }
+
+    let removedCount = 0;
+    for (const prodId of candidateProdIds) {
+      const prod: any = await CanonicalProduct.findOne({ _id: prodId, organizationId }).lean();
+      if (!prod) continue;
+
+      // Only clean up products that were imported from eBay; preserve merchant's own non-eBay catalog products
+      const isEbayOriginated =
+        /^ebay$/i.test(String(prod.brand || '').trim()) ||
+        /^EBAY-/i.test(String(prod.masterSku || '').trim());
+      if (!isEbayOriginated) continue;
+
+      // Keep product if it still maps to any active channel (Shopify, Custom Store, or another active eBay listing)
+      const activeMappingCount = await ProductMapping.countDocuments({
+        organizationId,
+        canonicalProductId: prod._id,
+        status: MappingStatus.MAPPED,
+      });
+      if (activeMappingCount > 0) continue;
+
+      const prodVars = await ProductVariant.find({
+        organizationId,
+        canonicalProductId: prod._id,
+      })
+        .select('_id')
+        .lean();
+      const varIds = prodVars.map((v: any) => v._id);
+
+      // Protect historical orders / P&L integrity
+      if (varIds.length > 0) {
+        const hasOrders = await OrderLine.exists({
+          organizationId,
+          canonicalVariantId: { $in: varIds },
+        });
+        if (hasOrders) continue;
+      }
+
+      await ProductMapping.deleteMany({ organizationId, canonicalProductId: prod._id });
+      if (varIds.length > 0) {
+        await InventoryItem.deleteMany({ organizationId, canonicalVariantId: { $in: varIds } });
+        await ProductVariant.deleteMany({ organizationId, canonicalProductId: prod._id });
+      }
+      await CanonicalProduct.deleteOne({ organizationId, _id: prod._id });
+      removedCount++;
+    }
+
+    if (removedCount > 0) {
+      logger.info(`[eBay Cleanup] Removed ${removedCount} unlisted eBay-imported catalog product(s) no longer present on live Seller Hub.`);
+    }
+    return removedCount;
   }
 
   /**

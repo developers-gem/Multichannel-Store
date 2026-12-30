@@ -2,6 +2,7 @@ import mongoose from 'mongoose';
 import { Notification, INotificationDocument } from '../database/models';
 import { NotificationSeverity, NotificationCategory, ChannelType } from '@multichannel/shared';
 import { logger } from '../utils/logger';
+import { decodeHtmlEntities } from '../utils/listing-summary';
 
 export interface CreateNotificationDTO {
   organizationId?: mongoose.Types.ObjectId | string;
@@ -21,10 +22,13 @@ export class NotificationService {
         return null;
       }
 
+      const cleanTitle = decodeHtmlEntities(dto.title);
+      const cleanMessage = decodeHtmlEntities(dto.message);
+
       const doc = await Notification.create({
         organizationId: dto.organizationId,
-        title: dto.title,
-        message: dto.message,
+        title: cleanTitle,
+        message: cleanMessage,
         severity: dto.severity || NotificationSeverity.INFO,
         category: dto.category || NotificationCategory.INTEGRATION,
         channelType: dto.channelType,

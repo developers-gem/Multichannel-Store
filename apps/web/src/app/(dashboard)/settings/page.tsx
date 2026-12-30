@@ -5,6 +5,7 @@ import { useQuery, useMutation, useQueryClient } from '@tanstack/react-query';
 import { api } from '@/lib/api';
 import { useThemeStore, THEMES, ThemeId } from '@/lib/theme';
 import { useCurrency, SUPPORTED_CURRENCIES, getCurrencyInfo } from '@/lib/currency';
+import { useAuthStore } from '@/lib/store';
 import {
   Settings as SettingsIcon,
   Save,
@@ -26,6 +27,7 @@ export default function SettingsPage() {
 
   const { theme: currentTheme, setTheme } = useThemeStore();
   const { currency: activeCurrency, setCurrency, format } = useCurrency();
+  const { organization } = useAuthStore();
 
   const { data: orgData, isLoading } = useQuery({
     queryKey: ['org-settings'],
@@ -49,10 +51,10 @@ export default function SettingsPage() {
 
   useEffect(() => {
     if (orgData) {
-      const cur = orgData.defaultCurrency || 'USD';
+      const cur = orgData.defaultCurrency || activeCurrency || organization?.defaultCurrency || 'GBP';
       setCurrency(cur);
       setFormData({
-        name: orgData.name || '',
+        name: orgData.name || organization?.name || '',
         defaultCurrency: cur,
         timezone: orgData.timezone || 'UTC',
         settings: {
@@ -62,8 +64,14 @@ export default function SettingsPage() {
           autoSyncPrices: orgData.settings?.autoSyncPrices ?? true,
         },
       });
+    } else if (organization?.name || activeCurrency) {
+      setFormData((prev) => ({
+        ...prev,
+        name: prev.name || organization?.name || '',
+        defaultCurrency: activeCurrency || prev.defaultCurrency,
+      }));
     }
-  }, [orgData, setCurrency]);
+  }, [orgData, setCurrency, activeCurrency, organization]);
 
   const updateMutation = useMutation({
     mutationFn: async () => {
@@ -347,7 +355,7 @@ export default function SettingsPage() {
               <div>
                 <span className="text-xs font-bold text-white block">Default Safety Stock</span>
                 <span className="text-[11px] text-slate-400 block mt-0.5">
-                  Buffer quantity held back from all connected channels to prevent overselling
+                  Buffer quantity held back from eBay allocations (and used to calculate Safe Max Available) to prevent overselling
                 </span>
               </div>
               <input
@@ -374,8 +382,7 @@ export default function SettingsPage() {
                   Strict Oversell Protection
                 </span>
                 <span className="text-[11px] text-slate-400 block mt-0.5">
-                  Automatically clamp channel inventory allocations when stock dips below safe
-                  thresholds
+                  Automatically clamp eBay inventory pushes when warehouse stock (minus Safety Reserve) dips below requested quantity
                 </span>
               </div>
               <input
@@ -400,7 +407,7 @@ export default function SettingsPage() {
                   Automated Background Inventory Propagation
                 </span>
                 <span className="text-[11px] text-slate-400 block mt-0.5">
-                  Push atomic stock reductions to Shopify, eBay, and Custom stores immediately upon order placement
+                  Automatically propagate warehouse stock changes &amp; eBay drip-feed auto-refills upon order placement, fulfillment, or cancellation (Shopify rules remain separate)
                 </span>
               </div>
               <input

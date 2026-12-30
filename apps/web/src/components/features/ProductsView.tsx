@@ -34,10 +34,29 @@ import {
   Percent,
   Store,
   Lock,
+  Link2,
 } from 'lucide-react';
 import { useCurrency } from '@/lib/currency';
 import { ZeroMappedModal } from '@/components/products/ZeroMappedModal';
 import { formatChannelSyncError } from '@/lib/format-error';
+
+const roundTo2 = (val: number): number => Math.round((Number(val) + Number.EPSILON) * 100) / 100;
+
+const decodeHtmlText = (input?: string): string => {
+  let out = String(input || '');
+  for (let i = 0; i < 3; i++) {
+    const next = out
+      .replace(/&amp;/gi, '&')
+      .replace(/&quot;/gi, '"')
+      .replace(/&#39;|&apos;/gi, "'")
+      .replace(/&lt;/gi, '<')
+      .replace(/&gt;/gi, '>')
+      .replace(/&#(\d+);/g, (_m, dec) => String.fromCharCode(Number(dec)));
+    if (next === out) break;
+    out = next;
+  }
+  return out;
+};
 
 export function ProductsView({ channelId }: { channelId?: string }) {
   const { format, symbol } = useCurrency();
@@ -180,6 +199,11 @@ export function ProductsView({ channelId }: { channelId?: string }) {
     channelType: string;
   } | null>(null);
   const [pushChannelErrors, setPushChannelErrors] = useState<Record<string, string>>({});
+  const [variationModalProduct, setVariationModalProduct] = useState<any | null>(null);
+  const [linkModeMap, setLinkModeMap] = useState<Record<string, 'publish' | 'link'>>({});
+  const [linkQueryMap, setLinkQueryMap] = useState<Record<string, string>>({});
+  const [linkMaxQtyMap, setLinkMaxQtyMap] = useState<Record<string, string>>({});
+  const [linkingChannelId, setLinkingChannelId] = useState<string | null>(null);
 
   // Fetch Canonical Products (or Store-Scoped Products when channelId is set)
   const { data: productResponse, isLoading } = useQuery({
@@ -534,6 +558,69 @@ export function ProductsView({ channelId }: { channelId?: string }) {
     },
   });
 
+  const linkChannelMutation = useMutation({
+    mutationFn: async ({
+      productId,
+      channelConnectionId,
+      externalListingId,
+      sku,
+      markupPercent,
+      shippingCharge,
+      maxDisplayQty,
+    }: {
+      productId: string;
+      channelConnectionId: string;
+      externalListingId?: string;
+      sku?: string;
+      markupPercent?: number;
+      shippingCharge?: number;
+      maxDisplayQty?: number | null;
+    }) => {
+      setLinkingChannelId(channelConnectionId);
+      const res: any = await api.post(`/products/${productId}/link-channel`, {
+        channelConnectionId,
+        ...(externalListingId ? { externalListingId } : {}),
+        ...(sku ? { sku } : {}),
+        ...(markupPercent !== undefined ? { markupPercent } : {}),
+        ...(shippingCharge !== undefined ? { shippingCharge } : {}),
+        ...(maxDisplayQty !== undefined ? { maxDisplayQty } : {}),
+      });
+      return res;
+    },
+    onSuccess: async (res: any) => {
+      setLinkingChannelId(null);
+      await Promise.all([
+        queryClient.invalidateQueries({ queryKey: ['canonical-products'] }),
+        queryClient.invalidateQueries({ queryKey: ['product-mappings'] }),
+        queryClient.invalidateQueries({ queryKey: ['inventory-items'] }),
+        queryClient.invalidateQueries({ queryKey: ['products-summary-counts'] }),
+        queryClient.invalidateQueries({ queryKey: ['channel-connections'] }),
+        queryClient.invalidateQueries({ queryKey: ['master-products-not-in-store'] }),
+      ]);
+      setPushChannelErrors({});
+      setPushModalProduct(null);
+      setNotification({
+        type: 'success',
+        text: res?.message || 'Linked Master Product to existing eBay listing without creating a duplicate.',
+      });
+      setTimeout(() => setNotification(null), 9000);
+    },
+    onError: (err: any) => {
+      const targetCh = linkingChannelId;
+      setLinkingChannelId(null);
+      const raw = err?.response?.data?.error?.message || err.message || 'Failed to link existing eBay listing';
+      const formatted = formatChannelSyncError(raw);
+      if (targetCh) {
+        setPushChannelErrors((prev) => ({ ...prev, [targetCh]: formatted.text }));
+      }
+      setNotification({
+        type: 'error',
+        text: formatted.text,
+      });
+      setTimeout(() => setNotification(null), 12000);
+    },
+  });
+
   // Import products from a specific channel into Master Catalog
   const importToCanonicalMutation = useMutation({
     mutationFn: async ({
@@ -747,19 +834,22 @@ export function ProductsView({ channelId }: { channelId?: string }) {
           retailPrice: typeof chDetail.previousBasePrice === 'number' ? chDetail.previousBasePrice : prodRetail,
         })
       : { costPrice: prodCost, profit: prodProfit, retailPrice: prodRetail };
-    const costPrice = resolvedChannelBase.costPrice;
-    const profit = resolvedChannelBase.profit;
-    const basePrice = resolvedChannelBase.retailPrice;
+    const costPrice = roundTo2(resolvedChannelBase.costPrice);
+    const profit = roundTo2(resolvedChannelBase.profit);
+    const basePrice = roundTo2(resolvedChannelBase.retailPrice);
     // On Main Dashboard / Master Products page (!channelId), unsynced stores default shipping to 0 until pushed
-    const shippingCharge = isSyncedChannel && typeof chDetail?.previousShippingCharge === 'number'
-      ? chDetail.previousShippingCharge
-      : (!channelId && !isSyncedChannel ? 0 : prodShipping);
-    const markupPercent =
+    const shippingCharge = roundTo2(
+      isSyncedChannel && typeof chDetail?.previousShippingCharge === 'number'
+        ? chDetail.previousShippingCharge
+        : (!channelId && !isSyncedChannel ? 0 : prodShipping)
+    );
+    const markupPercent = roundTo2(
       isSyncedChannel && typeof chDetail?.previousMarkupPercent === 'number'
         ? chDetail.previousMarkupPercent
         : (fallbackMapping?.priceModifier?.type === 'PERCENTAGE' && typeof fallbackMapping.priceModifier.value === 'number'
           ? fallbackMapping.priceModifier.value
-          : badge.defaultFee);
+          : badge.defaultFee)
+    );
     const customMarkup = [0, 5, 10, 12, 15].includes(markupPercent) ? '' : String(markupPercent);
     // Both /products and /stores/[channelId]/products preserve exact historical pushed VAT on already-synced stores
     const vatEnabled =
@@ -814,6 +904,10 @@ export function ProductsView({ channelId }: { channelId?: string }) {
 
   const openPushModal = (prod: any) => {
     setPushChannelErrors({});
+    setLinkModeMap({});
+    setLinkQueryMap({});
+    setLinkMaxQtyMap({});
+    setLinkingChannelId(null);
     setPushModalProduct(prod);
     const modalChannels = channelId
       ? activeChannels.filter((c: any) => String(c._id?._id || c._id?.id || c._id) === String(channelId))
@@ -1612,20 +1706,21 @@ export function ProductsView({ channelId }: { channelId?: string }) {
                     />
                   </th>
                 )}
-                <th className="py-3 px-4">Master SKU</th>
-                <th className="py-3 px-4">Product Name & Brand</th>
-                <th className="py-3 px-4 text-center">Variants</th>
-                <th className="py-3 px-4 text-center">Total Stock</th>
-                <th className="py-3 px-4 text-center">Mapped Channels</th>
-                <th className="py-3 px-4 text-right">Default Retail</th>
-                <th className="py-3 px-4 text-center">Status</th>
-                <th className="py-3 px-4 text-right">Actions</th>
+                <th className="py-3 px-3">SKU / Custom Label</th>
+                <th className="py-3 px-3">Product Name</th>
+                <th className="py-3 px-3 text-center">Variants</th>
+                <th className="py-3 px-3 text-center">Total Stock</th>
+                <th className="py-3 px-3 text-center">Mapped Channels</th>
+                <th className="py-3 px-3 text-right">Default Price</th>
+                <th className="py-3 px-3 text-right">Store Price</th>
+                <th className="py-3 px-3 text-center">Status</th>
+                <th className="py-3 px-3 text-right whitespace-nowrap">Actions</th>
               </tr>
             </thead>
             <tbody className="divide-y divide-slate-800/80">
               {isLoading ? (
                 <tr>
-                  <td colSpan={9} className="py-12 text-center text-slate-500">
+                  <td colSpan={10} className="py-12 text-center text-slate-500">
                     Loading canonical catalog...
                   </td>
                 </tr>
@@ -1633,6 +1728,17 @@ export function ProductsView({ channelId }: { channelId?: string }) {
                 products.map((p: any) => {
                   const pMappings = getProductMappings(p._id);
                   const isProductSelected = selectedProductIds.includes(p._id);
+                  const variantCount = p.variants?.length || p.totalVariants || 1;
+                  const isMultiVariant = variantCount > 1;
+                  const storePricesList: any[] = Array.isArray(p.storePrices) ? p.storePrices : [];
+                  const hasStoreRange =
+                    typeof p.storePriceMin === 'number' &&
+                    typeof p.storePriceMax === 'number' &&
+                    p.storePriceMax > p.storePriceMin;
+                  const hasDefaultRange =
+                    typeof p.defaultPriceMin === 'number' &&
+                    typeof p.defaultPriceMax === 'number' &&
+                    p.defaultPriceMax > p.defaultPriceMin;
                   const mappedChannels = Array.from(
                     new Set(
                       pMappings.map(
@@ -1659,19 +1765,51 @@ export function ProductsView({ channelId }: { channelId?: string }) {
                           />
                         </td>
                       )}
-                      <td className="py-3.5 px-4 font-mono font-bold text-brand-400">
-                        {p.masterSku}
+                      <td className="py-3.5 px-3 font-mono font-bold text-brand-400">
+                        {p.displaySku || p.masterSku}
                       </td>
-                      <td className="py-3.5 px-4">
-                        <div className="font-semibold text-slate-200">{p.title}</div>
-                        {p.brand && (
-                          <span className="text-[10px] text-slate-500 font-medium">{p.brand}</span>
+                      <td className="py-3.5 px-3 max-w-[280px]">
+                        <div className="font-semibold text-slate-200 leading-snug">
+                          {decodeHtmlText(p.title)}
+                        </div>
+                        <div className="mt-1 flex flex-wrap items-center gap-2 text-[10px]">
+                          {p.primaryListingId ? (
+                            <span className="text-slate-400 font-mono">
+                              Buy It Now &bull; {p.primaryListingId}
+                            </span>
+                          ) : (
+                            p.brand && <span className="text-slate-500 font-medium">{p.brand}</span>
+                          )}
+                          {p.primaryListingId && p.brand && (
+                            <span className="text-slate-500">&bull; {p.brand}</span>
+                          )}
+                        </div>
+                        {isMultiVariant && (
+                          <button
+                            type="button"
+                            onClick={() => setVariationModalProduct(p)}
+                            className="mt-1.5 inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-pink-950/70 hover:bg-pink-900/80 text-pink-300 border border-pink-700/70 text-[10px] font-bold transition cursor-pointer"
+                            title="Click to view all variations, SKUs, Default Prices & Live Store Prices"
+                          >
+                            <Layers className="w-3 h-3" />
+                            <span>[{variantCount} variations]</span>
+                          </button>
                         )}
                       </td>
                       <td className="py-3.5 px-4 text-center font-semibold text-slate-300">
-                        <span className="bg-slate-800 px-2 py-0.5 rounded text-[10px]">
-                          {p.variants?.length || p.totalVariants || 1}
-                        </span>
+                        {isMultiVariant ? (
+                          <button
+                            type="button"
+                            onClick={() => setVariationModalProduct(p)}
+                            className="bg-pink-950/60 hover:bg-pink-900/80 text-pink-300 border border-pink-800/70 px-2 py-0.5 rounded text-[10px] font-bold cursor-pointer transition"
+                          >
+                            {variantCount}
+                          </button>
+                        ) : (
+                          <span className="bg-slate-800 px-2 py-0.5 rounded text-[10px]">
+                            {variantCount}
+                          </span>
+                        )}
                       </td>
                       <td className="py-3.5 px-4 text-center font-semibold text-slate-300">
                         <span className="text-emerald-400 font-mono font-bold">
@@ -1709,8 +1847,51 @@ export function ProductsView({ channelId }: { channelId?: string }) {
                           )}
                         </div>
                       </td>
-                      <td className="py-3.5 px-4 text-right font-semibold text-white">
-                        {format(p.defaultRetailPrice)}
+                      <td className="py-3.5 px-4 text-right font-mono font-semibold text-white">
+                        {hasDefaultRange ? (
+                          <span className="text-xs">
+                            {format(p.defaultPriceMin)} &ndash; {format(p.defaultPriceMax)}
+                          </span>
+                        ) : (
+                          <span>{format(p.defaultRetailPrice)}</span>
+                        )}
+                      </td>
+                      <td className="py-3.5 px-4 text-right font-mono">
+                        {storePricesList.length > 0 && typeof p.storePriceMin === 'number' ? (
+                          <div className="flex flex-col items-end gap-0.5">
+                            <span className="text-xs font-extrabold text-emerald-400">
+                              {hasStoreRange
+                                ? `${format(p.storePriceMin)} – ${format(p.storePriceMax)}`
+                                : format(p.storePriceMin)}
+                            </span>
+                            <div className="flex flex-wrap justify-end gap-1">
+                              {storePricesList.map((sp: any) => (
+                                <span
+                                  key={sp.channelConnectionId}
+                                  className={`inline-flex items-center gap-1 px-1.5 py-0.5 rounded text-[9px] font-bold border ${
+                                    sp.isOutOfSync
+                                      ? 'bg-amber-950/70 text-amber-300 border-amber-700/70'
+                                      : sp.channelType === 'SHOPIFY'
+                                        ? 'bg-emerald-950/70 text-emerald-300 border-emerald-800/60'
+                                        : 'bg-sky-950/70 text-sky-300 border-sky-800/60'
+                                  }`}
+                                  title={`${sp.channelName}: ${
+                                    sp.priceMax > sp.priceMin
+                                      ? `${format(sp.priceMin)} – ${format(sp.priceMax)}`
+                                      : format(sp.price)
+                                  }`}
+                                >
+                                  <span>{sp.channelType === 'EBAY' ? 'eBay' : sp.channelType === 'SHOPIFY' ? 'Shopify' : sp.channelName}</span>
+                                  {sp.isOutOfSync && <span>&bull; Out of Sync</span>}
+                                </span>
+                              ))}
+                            </div>
+                          </div>
+                        ) : (
+                          <span className="text-[10px] text-slate-500 bg-slate-950/70 border border-slate-800 px-2 py-0.5 rounded">
+                            Not Listed
+                          </span>
+                        )}
                       </td>
                       <td className="py-3.5 px-4 text-center">
                         <span
@@ -1723,13 +1904,13 @@ export function ProductsView({ channelId }: { channelId?: string }) {
                           {p.status}
                         </span>
                       </td>
-                      <td className="py-3.5 px-4 text-right">
+                      <td className="py-3.5 px-3 text-right whitespace-nowrap">
                         <div className="flex items-center justify-end gap-1.5">
                           {/* Push / Publish to Channels Button */}
                           <button
                             onClick={() => openPushModal(p)}
                             title="Push / Publish to Channels (Shopify, eBay)"
-                            className="flex items-center gap-1.5 px-2.5 py-1.5 bg-brand-600/20 hover:bg-brand-600 text-brand-300 hover:text-white rounded-lg border border-brand-500/30 transition text-[11px] font-semibold cursor-pointer"
+                            className="flex items-center gap-1 px-2 py-1.5 bg-brand-600/20 hover:bg-brand-600 text-brand-300 hover:text-white rounded-lg border border-brand-500/30 transition text-[11px] font-semibold cursor-pointer whitespace-nowrap"
                           >
                             <Share2 className="w-3.5 h-3.5" />
                             <span>Channels</span>
@@ -1744,10 +1925,10 @@ export function ProductsView({ channelId }: { channelId?: string }) {
                             }}
                             disabled={deleteMutation.isPending && deletingId === p._id}
                             title="Manage channel mappings and unmap from stores"
-                            className="flex items-center gap-1.5 px-2.5 py-1.5 bg-red-500/10 hover:bg-red-600 text-red-400 hover:text-white rounded-lg border border-red-500/20 hover:border-red-500 transition text-[11px] font-semibold cursor-pointer disabled:opacity-50"
+                            className="flex items-center gap-1 px-2 py-1.5 bg-red-500/10 hover:bg-red-600 text-red-400 hover:text-white rounded-lg border border-red-500/20 hover:border-red-500 transition text-[11px] font-semibold cursor-pointer disabled:opacity-50 whitespace-nowrap"
                           >
                             <Trash2 className="w-3.5 h-3.5" />
-                            <span>Unmap & Delete</span>
+                            <span>Unmap &amp; Delete</span>
                           </button>
                         </div>
                       </td>
@@ -1756,7 +1937,7 @@ export function ProductsView({ channelId }: { channelId?: string }) {
                 })
               ) : (
                 <tr>
-                  <td colSpan={9} className="py-12 text-center text-slate-500">
+                  <td colSpan={10} className="py-12 text-center text-slate-500">
                     <Package className="w-8 h-8 mx-auto text-slate-700 mb-2" />
                     {channelFilter === 'SHOPIFY' ? (
                       <div>
@@ -2145,9 +2326,9 @@ export function ProductsView({ channelId }: { channelId?: string }) {
                   <span className="text-[10px] text-brand-400 font-mono uppercase font-bold tracking-wider">
                     Selected Canonical Product (Master Base)
                   </span>
-                  <div className="text-sm font-bold text-white mt-0.5">{pushModalProduct.title}</div>
+                  <div className="text-sm font-bold text-white mt-0.5">{decodeHtmlText(pushModalProduct.title)}</div>
                   <div className="flex flex-wrap items-center gap-x-3 gap-y-1 mt-1.5 text-xs text-slate-300 font-mono">
-                    <span>SKU: <strong className="text-white">{pushModalProduct.masterSku}</strong></span>
+                    <span>SKU: <strong className="text-white">{pushModalProduct.displaySku || pushModalProduct.masterSku}</strong></span>
                     <span>&bull;</span>
                     <span>Cost: <strong className="text-slate-200">{format(baseCost)}</strong></span>
                     <span>&bull;</span>
@@ -2367,7 +2548,117 @@ export function ProductsView({ channelId }: { channelId?: string }) {
                             </div>
                           )}
 
-                          {/* PRICING, PROFIT, SHIPPING, PLATFORM FEE, VAT & FINAL BREAKDOWN */}
+                          {/* PRICING, PROFIT, SHIPPING, PLATFORM FEE, VAT & FINAL BREAKDOWN (OR LINK EXISTING EBAY LISTING) */}
+                          {!isAlreadySynced && channel.channelType === 'EBAY' && (
+                            <div
+                              className="mt-3 flex items-center gap-1 p-1 rounded-xl bg-slate-950/90 border border-slate-800"
+                              onClick={(e) => e.stopPropagation()}
+                            >
+                              <button
+                                type="button"
+                                onClick={() => setLinkModeMap((prev) => ({ ...prev, [chId]: 'publish' }))}
+                                className={`flex-1 py-1.5 px-2 rounded-lg text-[10px] font-bold transition cursor-pointer ${
+                                  (linkModeMap[chId] || 'publish') === 'publish'
+                                    ? 'bg-brand-600 text-white shadow-sm'
+                                    : 'text-slate-400 hover:text-white'
+                                }`}
+                              >
+                                Publish New
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  setLinkModeMap((prev) => ({ ...prev, [chId]: 'link' }));
+                                  setLinkQueryMap((prev) => ({
+                                    ...prev,
+                                    [chId]: prev[chId] ?? (pushModalProduct.masterSku || ''),
+                                  }));
+                                }}
+                                className={`flex-1 py-1.5 px-2 rounded-lg text-[10px] font-bold transition cursor-pointer flex items-center justify-center gap-1 ${
+                                  linkModeMap[chId] === 'link'
+                                    ? 'bg-amber-600 text-white shadow-sm'
+                                    : 'text-slate-400 hover:text-white'
+                                }`}
+                              >
+                                <Link2 className="w-3 h-3" />
+                                <span>Link Existing</span>
+                              </button>
+                            </div>
+                          )}
+
+                          {!isAlreadySynced && channel.channelType === 'EBAY' && linkModeMap[chId] === 'link' ? (
+                            <div
+                              className="mt-2.5 p-3 bg-slate-900/90 border border-amber-800/50 rounded-xl space-y-2.5"
+                              onClick={(e) => e.stopPropagation()}
+                            >
+                              <p className="text-[11px] text-amber-200/90 leading-snug">
+                                Attach this Master Product to an <strong>already-live eBay listing</strong> without creating a duplicate listing on Seller Hub.
+                              </p>
+                              <div>
+                                <label className="block text-[10px] font-bold text-slate-300 uppercase tracking-wider mb-1">
+                                  eBay Item ID or Seller Hub SKU
+                                </label>
+                                <input
+                                  type="text"
+                                  placeholder="e.g. 227679014617 or 3YM61AE"
+                                  value={linkQueryMap[chId] ?? ''}
+                                  onChange={(e) =>
+                                    setLinkQueryMap((prev) => ({ ...prev, [chId]: e.target.value }))
+                                  }
+                                  className="w-full px-2.5 py-1.5 rounded-lg bg-slate-950 border border-slate-700 text-white font-mono text-xs focus:border-amber-500 focus:outline-none"
+                                />
+                              </div>
+                              <div>
+                                <label className="block text-[10px] font-bold text-slate-300 uppercase tracking-wider mb-1">
+                                  eBay Max Display Qty (Drip-Feed Cap, Optional)
+                                </label>
+                                <input
+                                  type="number"
+                                  min={1}
+                                  placeholder="Optional (e.g. 2 for selling limit)"
+                                  value={linkMaxQtyMap[chId] ?? ''}
+                                  onChange={(e) =>
+                                    setLinkMaxQtyMap((prev) => ({ ...prev, [chId]: e.target.value }))
+                                  }
+                                  className="w-full px-2.5 py-1.5 rounded-lg bg-slate-950 border border-slate-700 text-white font-mono text-xs focus:border-amber-500 focus:outline-none"
+                                />
+                              </div>
+                              <button
+                                type="button"
+                                disabled={
+                                  linkingChannelId !== null ||
+                                  !(linkQueryMap[chId] || '').trim()
+                                }
+                                onClick={() => {
+                                  const rawInput = (linkQueryMap[chId] || '').trim();
+                                  const isNumericItemId = /^\d{9,15}$/.test(rawInput);
+                                  const maxCapRaw = (linkMaxQtyMap[chId] || '').trim();
+                                  const maxDisplayQty = maxCapRaw && Number(maxCapRaw) > 0 ? Math.floor(Number(maxCapRaw)) : null;
+                                  linkChannelMutation.mutate({
+                                    productId: pushModalProduct._id,
+                                    channelConnectionId: chId,
+                                    ...(isNumericItemId ? { externalListingId: rawInput } : { sku: rawInput }),
+                                    markupPercent: feePercent,
+                                    shippingCharge: conf.shippingCharge || 0,
+                                    maxDisplayQty,
+                                  });
+                                }}
+                                className="w-full py-2 px-3 rounded-xl bg-amber-600 hover:bg-amber-500 text-white text-xs font-bold transition shadow-md shadow-amber-600/20 flex items-center justify-center gap-1.5 cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed"
+                              >
+                                {linkingChannelId === chId ? (
+                                  <>
+                                    <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                                    <span>Linking Existing eBay Listing...</span>
+                                  </>
+                                ) : (
+                                  <>
+                                    <Link2 className="w-3.5 h-3.5" />
+                                    <span>Link Existing Listing (No Duplicate)</span>
+                                  </>
+                                )}
+                              </button>
+                            </div>
+                          ) : (
                           <div
                             className="mt-3 p-3 bg-slate-900/90 border border-slate-800/90 rounded-xl space-y-2.5"
                             onClick={(e) => e.stopPropagation()}
@@ -2385,7 +2676,7 @@ export function ProductsView({ channelId }: { channelId?: string }) {
                                   min={0}
                                   disabled={true}
                                   readOnly={true}
-                                  value={conf.costPrice}
+                                  value={roundTo2(conf.costPrice)}
                                   className="w-full px-2 py-1 rounded-lg bg-slate-900/60 border border-slate-700/80 text-slate-300 font-mono text-xs opacity-80 cursor-not-allowed focus:outline-none"
                                 />
                               </div>
@@ -2399,7 +2690,7 @@ export function ProductsView({ channelId }: { channelId?: string }) {
                                   min={0}
                                   disabled={isAlreadySynced}
                                   readOnly={isAlreadySynced}
-                                  value={conf.profit}
+                                  value={roundTo2(conf.profit)}
                                   onChange={(e) => {
                                     if (isAlreadySynced) return;
                                     const val = Math.max(0, parseFloat(e.target.value) || 0);
@@ -2434,7 +2725,7 @@ export function ProductsView({ channelId }: { channelId?: string }) {
                                   min={0}
                                   disabled={true}
                                   readOnly={true}
-                                  value={conf.basePrice}
+                                  value={roundTo2(conf.basePrice)}
                                   className="w-full px-2 py-1 rounded-lg bg-slate-900/60 border border-slate-700/80 text-slate-300 font-mono text-xs opacity-80 cursor-not-allowed focus:outline-none"
                                 />
                               </div>
@@ -2448,7 +2739,7 @@ export function ProductsView({ channelId }: { channelId?: string }) {
                                   min={0}
                                   disabled={isAlreadySynced}
                                   readOnly={isAlreadySynced}
-                                  value={conf.shippingCharge}
+                                  value={roundTo2(conf.shippingCharge)}
                                   onChange={(e) => {
                                     if (isAlreadySynced) return;
                                     const val = Math.max(0, parseFloat(e.target.value) || 0);
@@ -2641,6 +2932,7 @@ export function ProductsView({ channelId }: { channelId?: string }) {
                               </div>
                             </div>
                           </div>
+                          )}
                         </div>
 
                         <div className="mt-3 pt-2.5 border-t border-slate-800/80 flex items-center justify-between text-[11px]">
@@ -3393,6 +3685,137 @@ export function ProductsView({ channelId }: { channelId?: string }) {
                 type="button"
                 onClick={() => setIsPublishMasterModalOpen(false)}
                 className="px-4 py-2 rounded-xl text-xs text-slate-400 hover:text-white transition"
+              >
+                Close
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* VARIATIONS DETAILS POPUP MODAL */}
+      {variationModalProduct && (
+        <div className="fixed inset-0 bg-black/75 backdrop-blur-sm z-50 flex items-center justify-center p-4">
+          <div className="bg-slate-900 border border-slate-700 rounded-2xl max-w-4xl w-full p-6 shadow-2xl flex flex-col max-h-[88vh]">
+            <div className="flex items-start justify-between gap-4 border-b border-slate-800 pb-4 shrink-0">
+              <div>
+                <h3 className="text-lg font-bold text-white flex items-center gap-2">
+                  <Layers className="w-5 h-5 text-pink-400" />
+                  <span>Product Variations ({variationModalProduct.variants?.length || 0})</span>
+                </h3>
+                <p className="text-xs text-slate-300 font-semibold mt-1">
+                  {decodeHtmlText(variationModalProduct.title)}
+                </p>
+                <div className="flex flex-wrap items-center gap-3 text-[11px] font-mono text-slate-400 mt-1">
+                  <span>
+                    SKU: <strong className="text-brand-300">{variationModalProduct.displaySku || variationModalProduct.masterSku}</strong>
+                  </span>
+                  {variationModalProduct.primaryListingId && (
+                    <span>
+                      Listing ID: <strong className="text-slate-200">{variationModalProduct.primaryListingId}</strong>
+                    </span>
+                  )}
+                  <span>
+                    Total Stock: <strong className="text-emerald-400">{variationModalProduct.totalStock ?? 0}</strong>
+                  </span>
+                </div>
+              </div>
+              <button
+                type="button"
+                onClick={() => setVariationModalProduct(null)}
+                className="px-2.5 py-1 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-300 hover:text-white text-xs cursor-pointer"
+              >
+                &times;
+              </button>
+            </div>
+
+            <div className="overflow-y-auto mt-4 flex-1 border border-slate-800 rounded-xl">
+              <table className="w-full text-left text-xs">
+                <thead className="bg-slate-800/80 text-slate-300 uppercase text-[10px] font-bold sticky top-0">
+                  <tr>
+                    <th className="py-2.5 px-3">Variation Title</th>
+                    <th className="py-2.5 px-3">SKU</th>
+                    <th className="py-2.5 px-3 text-right">Cost</th>
+                    <th className="py-2.5 px-3 text-right">Profit</th>
+                    <th className="py-2.5 px-3 text-right">Default Price</th>
+                    <th className="py-2.5 px-3 text-right">Store Price</th>
+                    <th className="py-2.5 px-3 text-center">Stock</th>
+                    <th className="py-2.5 px-3 text-center">Mapping</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-slate-800/70">
+                  {(variationModalProduct.variants || []).map((v: any) => {
+                    const vStorePrices: any[] = Array.isArray(v.storePrices) ? v.storePrices : [];
+                    return (
+                      <tr key={v._id || v.sku} className="hover:bg-slate-800/40">
+                        <td className="py-2.5 px-3 font-medium text-slate-200 max-w-[230px]">
+                          <div className="truncate" title={decodeHtmlText(v.title)}>
+                            {decodeHtmlText(v.title)}
+                          </div>
+                        </td>
+                        <td className="py-2.5 px-3 font-mono text-[11px] text-brand-300">
+                          {v.displaySku || v.sku}
+                        </td>
+                        <td className="py-2.5 px-3 text-right font-mono text-slate-300">
+                          {format(v.costPrice ?? 0)}
+                        </td>
+                        <td className="py-2.5 px-3 text-right font-mono text-emerald-400">
+                          +{format(v.profit ?? 0)}
+                        </td>
+                        <td className="py-2.5 px-3 text-right font-mono font-bold text-white">
+                          {format(v.retailPrice ?? 0)}
+                        </td>
+                        <td className="py-2.5 px-3 text-right font-mono">
+                          {vStorePrices.length > 0 ? (
+                            <div className="flex flex-col items-end gap-0.5">
+                              {vStorePrices.map((sp: any) => (
+                                <span key={sp.channelConnectionId} className="text-[11px] text-emerald-400 font-bold">
+                                  {sp.channelType === 'EBAY' ? 'eBay' : sp.channelType === 'SHOPIFY' ? 'Shopify' : sp.channelName}:{' '}
+                                  {format(sp.price)}
+                                </span>
+                              ))}
+                            </div>
+                          ) : (
+                            <span className="text-[10px] text-slate-500">Not Listed</span>
+                          )}
+                        </td>
+                        <td className="py-2.5 px-3 text-center font-mono font-bold text-emerald-400">
+                          {v.trackedStock ?? 0}
+                        </td>
+                        <td className="py-2.5 px-3 text-center">
+                          {(v.mappedCount ?? 0) > 0 ? (
+                            <span className="px-2 py-0.5 rounded bg-purple-950/80 text-purple-300 border border-purple-800/60 text-[10px] font-bold">
+                              {v.mappedCount} mapped
+                            </span>
+                          ) : (
+                            <span className="px-2 py-0.5 rounded bg-slate-800 text-slate-400 text-[10px]">
+                              Unmapped
+                            </span>
+                          )}
+                        </td>
+                      </tr>
+                    );
+                  })}
+                </tbody>
+              </table>
+            </div>
+
+            <div className="flex items-center justify-between pt-4 mt-4 border-t border-slate-800 shrink-0">
+              <button
+                type="button"
+                onClick={() => {
+                  const prod = variationModalProduct;
+                  setVariationModalProduct(null);
+                  openPushModal(prod);
+                }}
+                className="px-4 py-2 rounded-xl bg-brand-600/20 hover:bg-brand-600 text-brand-300 hover:text-white border border-brand-500/30 text-xs font-semibold transition cursor-pointer"
+              >
+                Open Channels &amp; Push
+              </button>
+              <button
+                type="button"
+                onClick={() => setVariationModalProduct(null)}
+                className="px-4 py-2 rounded-xl bg-slate-800 hover:bg-slate-700 text-xs font-semibold text-white transition cursor-pointer"
               >
                 Close
               </button>
