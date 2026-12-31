@@ -1874,5 +1874,220 @@ describe('eBay Push Persistence & No Auto-Deletion Safeguards', () => {
     expect(varUpdateRes.success).toBe(true);
     expect(axiosPostSpy).toHaveBeenCalledTimes(3); // ReviseInventoryStatus(no sku), ReviseInventoryStatus(with sku), ReviseFixedPriceItem(VariationSpecifics)
   });
+
+  it('formats multi-variation display names like eBay Seller Hub ("Key: Value; ...") without repeating the parent listing title', async () => {
+    vi.restoreAllMocks();
+    const { formatVariationDisplayName } = await import('../services/api/src/utils/listing-summary');
+    expect(
+      formatVariationDisplayName({
+        parentTitle: 'Epson 406 / 406XL Umbrella Ink Cartridge For WorkForce Pro WF-3920 WF-3925 LOT',
+        variationTitle: 'Epson 406 / 406XL Umbrella Ink Cartridge For WorkForce Pro WF-3920 WF-3925 LOT - Standard Capacity / Epson 406 Black – T17G1',
+        variationSpecifics: {
+          Capacity: 'Standard Capacity',
+          'Pack Size': 'Epson 406 Black – T17G1',
+        },
+        sku: 'C13T17G14010',
+        isMultiVariant: true,
+      })
+    ).toBe('Capacity: Standard Capacity; Pack Size: Epson 406 Black – T17G1');
+
+    // Without specifics fallback, still strips parent title prefix
+    expect(
+      formatVariationDisplayName({
+        parentTitle: 'Genuine Canon PG-595 LO',
+        variationTitle: 'Genuine Canon PG-595 LO - Standard Capacity / Canon PG-595 / CL-586 Ink Multipack',
+        sku: 'PG-595+CL-586',
+        isMultiVariant: true,
+      })
+    ).toBe('Standard Capacity / Canon PG-595 / CL-586 Ink Multipack');
+
+    // Integration check on GET /api/v1/products & GET /api/v1/inventory?grouped=true
+    const pMulti = await CanonicalProduct.create({
+      organizationId,
+      title: 'Epson 406 / 406XL Umbrella Ink Cartridge LOT',
+      masterSku: 'EBAY-227683310232-TEST',
+      brand: 'eBay',
+      totalVariants: 2,
+    });
+    const v1 = await ProductVariant.create({
+      organizationId,
+      canonicalProductId: pMulti._id,
+      sku: 'C13T17G14010-T',
+      title: 'Epson 406 / 406XL Umbrella Ink Cartridge LOT - Standard Capacity / Epson 406 Black',
+      costPrice: 49.67,
+      profit: 0,
+      retailPrice: 49.67,
+    });
+    const v2 = await ProductVariant.create({
+      organizationId,
+      canonicalProductId: pMulti._id,
+      sku: 'C13T17G24010-T',
+      title: 'Epson 406 / 406XL Umbrella Ink Cartridge LOT - Standard Capacity / Epson 406 Cyan',
+      costPrice: 33.79,
+      profit: 0,
+      retailPrice: 33.79,
+    });
+    await InventoryItem.create([
+      { organizationId, canonicalVariantId: v1._id, sku: 'C13T17G14010-T', trackedStock: 6, availableToAllocate: 6 },
+      { organizationId, canonicalVariantId: v2._id, sku: 'C13T17G24010-T', trackedStock: 6, availableToAllocate: 6 },
+    ]);
+    const cp1 = await ChannelProduct.create({
+      organizationId,
+      channelConnectionId: ebayConnection._id,
+      channelType: ChannelType.EBAY,
+      externalProductId: '227683310232-T',
+      externalListingId: '227683310232-T',
+      externalVariantId: 'C13T17G14010-T',
+      title: v1.title,
+      sku: 'C13T17G14010-T',
+      price: 68.54,
+      inventoryQuantity: 6,
+      status: ChannelProductStatus.ACTIVE,
+      syncStatus: SyncStatus.SYNCED,
+      rawPayload: {
+        variationSpecifics: { Capacity: 'Standard Capacity', 'Pack Size': 'Epson 406 Black – T17G1' },
+      },
+    });
+    const cp2 = await ChannelProduct.create({
+      organizationId,
+      channelConnectionId: ebayConnection._id,
+      channelType: ChannelType.EBAY,
+      externalProductId: '227683310232-T',
+      externalListingId: '227683310232-T',
+      externalVariantId: 'C13T17G24010-T',
+      title: v2.title,
+      sku: 'C13T17G24010-T',
+      price: 46.63,
+      inventoryQuantity: 6,
+      status: ChannelProductStatus.ACTIVE,
+      syncStatus: SyncStatus.SYNCED,
+      rawPayload: {
+        variationSpecifics: { Capacity: 'Standard Capacity', 'Pack Size': 'Epson 406 Cyan – T17G2' },
+      },
+    });
+    await ProductMapping.create([
+      {
+        organizationId,
+        canonicalProductId: pMulti._id,
+        canonicalVariantId: v1._id,
+        channelConnectionId: ebayConnection._id,
+        channelProductId: cp1._id,
+        channelType: ChannelType.EBAY,
+        mappingConfidence: MappingConfidence.EXACT_SKU,
+        status: MappingStatus.MAPPED,
+      },
+      {
+        organizationId,
+        canonicalProductId: pMulti._id,
+        canonicalVariantId: v2._id,
+        channelConnectionId: ebayConnection._id,
+        channelProductId: cp2._id,
+        channelType: ChannelType.EBAY,
+        mappingConfidence: MappingConfidence.EXACT_SKU,
+        status: MappingStatus.MAPPED,
+      },
+    ]);
+
+    const [pRes, iRes] = await Promise.all([
+      request(app).get('/api/v1/products?search=EBAY-227683310232-TEST').set('Authorization', `Bearer ${authToken}`),
+      request(app).get('/api/v1/inventory?grouped=true&search=EBAY-227683310232-TEST').set('Authorization', `Bearer ${authToken}`),
+    ]);
+
+    expect(pRes.status).toBe(200);
+    expect(pRes.body.data[0].variants.map((v: any) => v.title).sort()).toEqual([
+      'Capacity: Standard Capacity; Pack Size: Epson 406 Black – T17G1',
+      'Capacity: Standard Capacity; Pack Size: Epson 406 Cyan – T17G2',
+    ]);
+    expect(iRes.status).toBe(200);
+    expect(iRes.body.data[0].variants.map((v: any) => v.variantTitle).sort()).toEqual([
+      'Capacity: Standard Capacity; Pack Size: Epson 406 Black – T17G1',
+      'Capacity: Standard Capacity; Pack Size: Epson 406 Cyan – T17G2',
+    ]);
+  });
+
+  it('re-maps auto-reconciled UNMAPPED eBay mappings when confirmed live on eBay while preserving manual unmaps', async () => {
+    vi.restoreAllMocks();
+
+    // 1. Auto-reconciled stale mapping recovers when confirmed live in Seller Hub
+    const autoProd = await CanonicalProduct.create({
+      organizationId,
+      title: 'Auto Recover Canon Var',
+      masterSku: 'PG-595+CL-586-REC',
+      defaultCostPrice: 51.98,
+      defaultProfit: 0,
+      defaultRetailPrice: 51.98,
+    });
+    const autoVar = await ProductVariant.create({
+      organizationId,
+      canonicalProductId: autoProd._id,
+      sku: 'PG-595+CL-586-REC',
+      title: 'Auto Recover Canon Var',
+      costPrice: 51.98,
+      profit: 0,
+      retailPrice: 51.98,
+    });
+    const autoCp = await ChannelProduct.create({
+      organizationId,
+      channelConnectionId: ebayConnection._id,
+      channelType: ChannelType.EBAY,
+      externalProductId: '227681672029',
+      externalListingId: '227681672029',
+      externalVariantId: 'PG-595+CL-586-REC',
+      title: 'Auto Recover Canon Var',
+      sku: 'PG-595+CL-586-REC',
+      price: 71.74,
+      inventoryQuantity: 5,
+      status: ChannelProductStatus.ACTIVE,
+      syncStatus: SyncStatus.SYNCED,
+    });
+    const autoMap = await ProductMapping.create({
+      organizationId,
+      canonicalProductId: autoProd._id,
+      canonicalVariantId: autoVar._id,
+      channelConnectionId: ebayConnection._id,
+      channelProductId: autoCp._id,
+      channelType: ChannelType.EBAY,
+      mappingConfidence: MappingConfidence.EXACT_SKU,
+      status: MappingStatus.UNMAPPED,
+      unmappedReason: 'Stale mapping reconciled: listing not active on eBay',
+    });
+
+    await EbayIngestionService.ingestItem({
+      organizationId,
+      connection: ebayConnection,
+      ebayItem: {
+        sku: 'PG-595+CL-586-REC',
+        listingId: '227681672029',
+        title: 'Auto Recover Canon Var',
+        price: 71.74,
+        quantity: 5,
+        offerStatus: 'PUBLISHED',
+        isPublished: true,
+      },
+    });
+    expect((await ProductMapping.findById(autoMap._id).lean())?.status).toBe(MappingStatus.MAPPED);
+
+    // 2. Manual unmap stays UNMAPPED even when item is live on eBay
+    await ChannelProduct.findByIdAndUpdate(autoCp._id, {
+      $set: { 'rawPayload.unmappedAt': new Date().toISOString() },
+    });
+    await ProductMapping.findByIdAndUpdate(autoMap._id, {
+      $set: { status: MappingStatus.UNMAPPED, unmappedReason: 'Manually unmapped by user' },
+    });
+    await EbayIngestionService.ingestItem({
+      organizationId,
+      connection: ebayConnection,
+      ebayItem: {
+        sku: 'PG-595+CL-586-REC',
+        listingId: '227681672029',
+        title: 'Auto Recover Canon Var',
+        price: 71.74,
+        quantity: 5,
+        offerStatus: 'PUBLISHED',
+        isPublished: true,
+      },
+    });
+    expect((await ProductMapping.findById(autoMap._id).lean())?.status).toBe(MappingStatus.UNMAPPED);
+  });
 });
 

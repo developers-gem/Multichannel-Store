@@ -31,7 +31,7 @@ import { ShopifyService } from '../../services/shopify.service';
 import { EbayService } from '../../services/ebay.service';
 import { escapeRegex } from '../../utils/channel-pricing';
 import { resolveEbayStockAllocation } from '../../utils/ebay-stock';
-import { summarizePricingForProduct, resolveDisplaySku, decodeHtmlEntities, formatCleanVariationTitle } from '../../utils/listing-summary';
+import { summarizePricingForProduct, resolveDisplaySku, decodeHtmlEntities, formatCleanVariationTitle, formatVariationDisplayName, extractVariationSpecificsFromMappings } from '../../utils/listing-summary';
 
 export class InventoryController {
   /**
@@ -236,6 +236,7 @@ export class InventoryController {
       allocations: any[];
       org: any;
       channelConnectionId?: string;
+      isMultiVariant?: boolean;
     }
   ) {
     const { mappings, activeConnections, allocations, org, channelConnectionId } = ctx;
@@ -412,14 +413,28 @@ export class InventoryController {
       fallbackDefaultPrice: retailPrice,
     });
 
+    const isMultiVariantProduct =
+      ctx.isMultiVariant !== undefined
+        ? ctx.isMultiVariant
+        : Number(product?.totalVariants || 1) > 1;
+    const vSpecs = extractVariationSpecificsFromMappings(variantMappings);
+
     return {
       ...item,
       displaySku: resolveDisplaySku(variant || item),
-      variantTitle: formatCleanVariationTitle({
-        parentTitle: product?.title || '',
-        variationTitle: variant?.title || resolveDisplaySku(variant || item),
-        sku: resolveDisplaySku(variant || item),
-      }),
+      variantTitle: isMultiVariantProduct
+        ? formatVariationDisplayName({
+            parentTitle: product?.title || '',
+            variationTitle: variant?.title || resolveDisplaySku(variant || item),
+            variationSpecifics: vSpecs,
+            sku: resolveDisplaySku(variant || item),
+            isMultiVariant: true,
+          })
+        : formatCleanVariationTitle({
+            parentTitle: product?.title || '',
+            variationTitle: variant?.title || resolveDisplaySku(variant || item),
+            sku: resolveDisplaySku(variant || item),
+          }),
       productTitle: decodeHtmlEntities(product?.title || variant?.title || resolveDisplaySku(variant || item)),
       canonicalProductId: product?._id || variant?.canonicalProductId || null,
       brand: product?.brand || 'Generic',
@@ -580,7 +595,7 @@ export class InventoryController {
             };
             return InventoryController.enrichInventoryRecord(
               { ...rawInv, canonicalVariantId: { ...v, canonicalProductId: prod } },
-              { mappings: prodMappings, activeConnections, allocations: allAllocations, org, channelConnectionId }
+              { mappings: prodMappings, activeConnections, allocations: allAllocations, org, channelConnectionId, isMultiVariant: prodVars.length > 1 }
             );
           });
 

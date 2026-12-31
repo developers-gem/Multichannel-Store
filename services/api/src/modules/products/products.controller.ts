@@ -33,7 +33,7 @@ import { EbayService } from '../../services/ebay.service';
 import { NotificationService } from '../../services/notification.service';
 import { escapeRegex, resolveMappingPricing } from '../../utils/channel-pricing';
 import { resolveEbayStockAllocation } from '../../utils/ebay-stock';
-import { summarizePricingForProduct, resolveDisplaySku, decodeHtmlEntities, formatCleanVariationTitle } from '../../utils/listing-summary';
+import { summarizePricingForProduct, resolveDisplaySku, decodeHtmlEntities, formatCleanVariationTitle, formatVariationDisplayName, extractVariationSpecificsFromMappings } from '../../utils/listing-summary';
 
 export class ProductsController {
   // GET /api/v1/products - List canonical products with pagination, search, and variant count
@@ -314,13 +314,22 @@ export class ProductsController {
             channelConnectionId: channelConnectionId || undefined,
             fallbackDefaultPrice: v.retailPrice ?? baseRetail,
           });
+          const vSpecs = extractVariationSpecificsFromMappings(vMappings);
           return {
             ...v,
-            title: formatCleanVariationTitle({
-              parentTitle: prod.title || '',
-              variationTitle: v.title || '',
-              sku: resolveDisplaySku(v),
-            }),
+            title: prodVariants.length > 1
+              ? formatVariationDisplayName({
+                  parentTitle: prod.title || '',
+                  variationTitle: v.title || '',
+                  variationSpecifics: vSpecs,
+                  sku: resolveDisplaySku(v),
+                  isMultiVariant: true,
+                })
+              : formatCleanVariationTitle({
+                  parentTitle: prod.title || '',
+                  variationTitle: v.title || '',
+                  sku: resolveDisplaySku(v),
+                }),
             costPrice: roundCurrency(Number(v.costPrice) || 0),
             profit: roundCurrency(Number(v.profit) || 0),
             retailPrice: roundCurrency(Number(v.retailPrice) || 0),

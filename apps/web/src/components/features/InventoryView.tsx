@@ -813,11 +813,10 @@ export function InventoryView({ channelId }: { channelId?: string }) {
         <div className="flex items-center gap-2">
           <button
             onClick={() => setActiveTab('levels')}
-            className={`px-4 py-2 rounded-xl text-xs font-bold transition flex items-center gap-2 cursor-pointer ${
-              activeTab === 'levels'
-                ? 'bg-brand-600 text-white shadow-lg shadow-brand-600/30'
-                : 'bg-slate-800 text-slate-400 hover:text-white border border-slate-700'
-            }`}
+            className={`px-4 py-2 rounded-xl text-xs font-bold transition flex items-center gap-2 cursor-pointer ${activeTab === 'levels'
+              ? 'bg-brand-600 text-white shadow-lg shadow-brand-600/30'
+              : 'bg-slate-800 text-slate-400 hover:text-white border border-slate-700'
+              }`}
           >
             <Boxes className="w-3.5 h-3.5" />
             <span>Live Inventory Matrix</span>
@@ -825,11 +824,10 @@ export function InventoryView({ channelId }: { channelId?: string }) {
 
           <button
             onClick={() => setActiveTab('movements')}
-            className={`px-4 py-2 rounded-xl text-xs font-bold transition flex items-center gap-2 cursor-pointer ${
-              activeTab === 'movements'
-                ? 'bg-brand-600 text-white shadow-lg shadow-brand-600/30'
-                : 'bg-slate-800 text-slate-400 hover:text-white border border-slate-700'
-            }`}
+            className={`px-4 py-2 rounded-xl text-xs font-bold transition flex items-center gap-2 cursor-pointer ${activeTab === 'movements'
+              ? 'bg-brand-600 text-white shadow-lg shadow-brand-600/30'
+              : 'bg-slate-800 text-slate-400 hover:text-white border border-slate-700'
+              }`}
           >
             <History className="w-3.5 h-3.5" />
             <span>Audit Ledger</span>
@@ -946,19 +944,18 @@ export function InventoryView({ channelId }: { channelId?: string }) {
                       setHealthFilter(filter);
                       setCurrentPage(1);
                     }}
-                    className={`px-2.5 py-1 rounded-lg font-semibold transition cursor-pointer text-[11px] ${
-                      healthFilter === filter
-                        ? 'bg-slate-800 text-white shadow-sm'
-                        : 'text-slate-400 hover:text-white'
-                    }`}
+                    className={`px-2.5 py-1 rounded-lg font-semibold transition cursor-pointer text-[11px] ${healthFilter === filter
+                      ? 'bg-slate-800 text-white shadow-sm'
+                      : 'text-slate-400 hover:text-white'
+                      }`}
                   >
                     {filter === 'ALL'
                       ? 'All Health'
                       : filter === 'IN_STOCK'
-                      ? 'In Stock'
-                      : filter === 'LOW_STOCK'
-                      ? 'Low Stock'
-                      : 'Out of Stock'}
+                        ? 'In Stock'
+                        : filter === 'LOW_STOCK'
+                          ? 'Low Stock'
+                          : 'Out of Stock'}
                   </button>
                 ))}
               </div>
@@ -970,11 +967,10 @@ export function InventoryView({ channelId }: { channelId?: string }) {
                     setSyncFilter(syncFilter === 'DATA_CHANGED' ? 'ALL' : 'DATA_CHANGED');
                     setCurrentPage(1);
                   }}
-                  className={`px-3 py-1 rounded-lg font-semibold transition cursor-pointer text-[11px] flex items-center gap-1.5 ${
-                    syncFilter === 'DATA_CHANGED'
-                      ? 'bg-amber-950/80 text-amber-300 border border-amber-800/80'
-                      : 'text-slate-400 hover:text-white'
-                  }`}
+                  className={`px-3 py-1 rounded-lg font-semibold transition cursor-pointer text-[11px] flex items-center gap-1.5 ${syncFilter === 'DATA_CHANGED'
+                    ? 'bg-amber-950/80 text-amber-300 border border-amber-800/80'
+                    : 'text-slate-400 hover:text-white'
+                    }`}
                   title="Filter items that have modified stock, price, or details and need re-syncing to channels"
                 >
                   <AlertTriangle className="w-3 h-3 text-amber-400" />
@@ -993,7 +989,7 @@ export function InventoryView({ channelId }: { channelId?: string }) {
                     <th className="py-3 px-3.5">SKU / Custom Label</th>
                     <th className="py-3 px-3.5">Product &amp; Variations</th>
                     <th className="py-3 px-3.5 text-center">STOCK</th>
-                    <th className="py-3 px-3.5 text-right">DEFAULT PRICE</th>
+                    {/* <th className="py-3 px-3.5 text-right">DEFAULT PRICE</th> */}
                     <th className="py-3 px-3.5 text-right">STORE PRICE</th>
                     <th className="py-3 px-3.5 text-center">HEALTH STATUS</th>
                     <th className="py-3 px-3.5 text-center">SHIPPING CHARGES</th>
@@ -1031,9 +1027,8 @@ export function InventoryView({ channelId }: { channelId?: string }) {
                       return (
                         <tr
                           key={item._id}
-                          className={`hover:bg-slate-800/40 transition ${
-                            item.isDataChanged ? 'bg-amber-950/10' : ''
-                          }`}
+                          className={`hover:bg-slate-800/40 transition ${item.isDataChanged ? 'bg-amber-950/10' : ''
+                            }`}
                         >
                           {/* 1. SKU */}
                           <td className="py-3.5 px-3.5">
@@ -1107,7 +1102,7 @@ export function InventoryView({ channelId }: { channelId?: string }) {
                           </td>
 
                           {/* 4. DEFAULT PRICE */}
-                          <td className="py-3.5 px-3.5 text-right font-mono">
+                          {/* <td className="py-3.5 px-3.5 text-right font-mono">
                             <div className="font-bold text-white text-xs">
                               {hasDefaultRange
                                 ? `${format(item.defaultPriceMin)} – ${format(item.defaultPriceMax)}`
@@ -1141,7 +1136,7 @@ export function InventoryView({ channelId }: { channelId?: string }) {
                                 );
                               })()}
                             </div>
-                          </td>
+                          </td> */}
 
                           {/* 5. STORE PRICE (Comparison right next to Default Price) */}
                           <td className="py-3.5 px-3.5 text-right font-mono">
@@ -1156,18 +1151,30 @@ export function InventoryView({ channelId }: { channelId?: string }) {
                                   {storePricesList.map((sp) => (
                                     <span
                                       key={sp.channelConnectionId}
-                                      className={`inline-flex items-center gap-1 px-1.5 py-0.5 rounded text-[9px] font-bold border ${
-                                        sp.isOutOfSync
-                                          ? 'bg-amber-950/70 text-amber-300 border-amber-700/70'
-                                          : sp.channelType === 'SHOPIFY'
-                                            ? 'bg-emerald-950/70 text-emerald-300 border-emerald-800/60'
-                                            : 'bg-sky-950/70 text-sky-300 border-sky-800/60'
-                                      }`}
-                                      title={`${sp.channelName}: ${
-                                        sp.priceMax > sp.priceMin
+                                      className={`inline-flex items-center gap-1 px-1.5 py-0.5 rounded text-[9px] font-bold border ${sp.isOutOfSync
+                                        ? 'bg-amber-950/70 text-amber-300 border-amber-700/70'
+                                        : sp.channelType === 'SHOPIFY'
+                                          ? 'bg-emerald-950/70 text-emerald-300 border-emerald-800/60'
+                                          : 'bg-sky-950/70 text-sky-300 border-sky-800/60'
+                                        }`}
+                                      title={(() => {
+                                        const cd = (item.channels || []).find(
+                                          (c) => String(c.connectionId) === String(sp.channelConnectionId)
+                                        );
+                                        const baseSummary = `${sp.channelName}: ${sp.priceMax > sp.priceMin
                                           ? `${format(sp.priceMin)} – ${format(sp.priceMax)}`
                                           : format(sp.price)
-                                      }`}
+                                          }`;
+                                        if (!cd) return baseSummary;
+                                        const parts = [
+                                          `Base ${format(cd.previousBasePrice ?? item.retailPrice ?? 0)}`,
+                                          (cd.previousProfit ?? 0) > 0 ? `+Profit ${format(cd.previousProfit!)}` : null,
+                                          (cd.previousShippingCharge ?? 0) > 0 ? `+Ship ${format(cd.previousShippingCharge!)}` : null,
+                                          `+Fee ${cd.previousMarkupPercent ?? 0}%`,
+                                          cd.storeVatEnabled ? `+VAT ${cd.storeVatRate ?? 0}%` : null,
+                                        ].filter(Boolean);
+                                        return `${baseSummary} (${parts.join(' ')})`;
+                                      })()}
                                     >
                                       <span>{sp.channelType === 'EBAY' ? 'eBay' : sp.channelType === 'SHOPIFY' ? 'Shopify' : sp.channelName}</span>
                                       {sp.isOutOfSync && <span>&bull; Out of Sync</span>}
@@ -1218,13 +1225,12 @@ export function InventoryView({ channelId }: { channelId?: string }) {
                           {/* 7. STATUS */}
                           <td className="py-3.5 px-3.5 text-center">
                             <span
-                              className={`px-2 py-0.5 rounded text-[10px] font-bold uppercase ${
-                                item.status === 'ACTIVE'
-                                  ? 'bg-emerald-950/80 text-emerald-400 border border-emerald-800/60'
-                                  : item.status === 'DRAFT'
+                              className={`px-2 py-0.5 rounded text-[10px] font-bold uppercase ${item.status === 'ACTIVE'
+                                ? 'bg-emerald-950/80 text-emerald-400 border border-emerald-800/60'
+                                : item.status === 'DRAFT'
                                   ? 'bg-slate-800 text-slate-300 border border-slate-700'
                                   : 'bg-red-950 text-red-400 border border-red-800/60'
-                              }`}
+                                }`}
                             >
                               {item.status || 'ACTIVE'}
                             </span>
@@ -1275,28 +1281,78 @@ export function InventoryView({ channelId }: { channelId?: string }) {
 
                           {/* 10. INFO UPDATED OR NOT & DATA CHANGED SYNC AGAIN BUTTON */}
                           <td className="py-3.5 px-3.5 text-center">
-                            {item.isDataChanged ? (
-                              <button
-                                type="button"
-                                onClick={() => {
-                                  if (isMultiVariant) {
-                                    setVariationModalGroupId(String(item.canonicalProductId || item._id));
-                                  } else if (primaryVar) {
-                                    handleOpenSync(primaryVar);
-                                  }
-                                }}
-                                className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-gradient-to-r from-amber-600 to-orange-600 hover:from-amber-500 hover:to-orange-500 text-white text-xs font-bold shadow-md shadow-amber-600/30 transition cursor-pointer animate-in fade-in"
-                                title="Data of this row has been updated! Click to sync again with connected channels"
-                              >
-                                <RefreshCw className="w-3.5 h-3.5 animate-spin" />
-                                <span>Data Changed &ndash; Sync Again</span>
-                              </button>
-                            ) : (
-                              <span className="inline-flex items-center gap-1 text-[11px] font-medium text-emerald-400 bg-emerald-950/40 border border-emerald-800/40 px-2.5 py-1 rounded-xl">
-                                <CheckCircle2 className="w-3.5 h-3.5" />
-                                <span>In Sync</span>
-                              </span>
-                            )}
+                            {(() => {
+                              const scopedChannels = channelId
+                                ? (item.channels || []).filter((c) => String(c.connectionId) === String(channelId))
+                                : (item.channels || []);
+                              const hasMappedChannel = scopedChannels.some((c) => c.isMapped && !c.isEndedOnChannel);
+                              const allEndedOnScope =
+                                scopedChannels.length > 0 &&
+                                scopedChannels.every((c) => c.isEndedOnChannel);
+                              const ebayMappedTotal = (item.variants || []).reduce((sum, v) => {
+                                const eCh = (v.channels || []).find(
+                                  (c) => c.isMapped && c.channelType === 'EBAY' && typeof c.channelStock === 'number'
+                                );
+                                return sum + (eCh ? (eCh.channelStock || 0) : 0);
+                              }, 0);
+                              const hasMappedEbay = (item.variants || []).some((v) =>
+                                (v.channels || []).some((c) => c.isMapped && c.channelType === 'EBAY')
+                              );
+                              const ebayDiffersFromWarehouse = hasMappedEbay && ebayMappedTotal !== item.trackedStock;
+
+                              if (allEndedOnScope) {
+                                return (
+                                  <span className="inline-flex items-center gap-1 text-[11px] font-bold text-amber-300 bg-amber-950/60 border border-amber-800/60 px-2.5 py-1 rounded-xl">
+                                    <AlertTriangle className="w-3.5 h-3.5" />
+                                    <span>Ended on Store</span>
+                                  </span>
+                                );
+                              }
+                              const allNeverSynced =
+                                !hasMappedChannel &&
+                                (item.variants || []).length > 0 &&
+                                (item.variants || []).every((v) => v.isNeverSynced);
+                              if (allNeverSynced || !hasMappedChannel) {
+                                return (
+                                  <span className="inline-flex items-center gap-1 text-[11px] font-bold text-slate-300 bg-slate-800/80 border border-slate-700 px-2.5 py-1 rounded-xl">
+                                    <AlertTriangle className="w-3.5 h-3.5 text-amber-400" />
+                                    <span>Not Mapped</span>
+                                  </span>
+                                );
+                              }
+                              if (item.isDataChanged) {
+                                return (
+                                  <button
+                                    type="button"
+                                    onClick={() => {
+                                      if (isMultiVariant) {
+                                        setVariationModalGroupId(String(item.canonicalProductId || item._id));
+                                      } else if (primaryVar) {
+                                        handleOpenSync(primaryVar);
+                                      }
+                                    }}
+                                    className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-gradient-to-r from-amber-600 to-orange-600 hover:from-amber-500 hover:to-orange-500 text-white text-xs font-bold shadow-md shadow-amber-600/30 transition cursor-pointer animate-in fade-in"
+                                    title="Data of this row has been updated! Click to sync again with connected channels"
+                                  >
+                                    <RefreshCw className="w-3.5 h-3.5 animate-spin" />
+                                    <span>Data Changed &ndash; Sync Again</span>
+                                  </button>
+                                );
+                              }
+                              return (
+                                <div className="inline-flex flex-col items-center gap-0.5">
+                                  <span className="inline-flex items-center gap-1 text-[11px] font-medium text-emerald-400 bg-emerald-950/40 border border-emerald-800/40 px-2.5 py-1 rounded-xl">
+                                    <CheckCircle2 className="w-3.5 h-3.5" />
+                                    <span>In Sync</span>
+                                  </span>
+                                  {ebayDiffersFromWarehouse && (
+                                    <span className="text-[10px] font-mono text-amber-300">
+                                      eBay Qty: {ebayMappedTotal}
+                                    </span>
+                                  )}
+                                </div>
+                              );
+                            })()}
                           </td>
                         </tr>
                       );
@@ -1374,11 +1430,10 @@ export function InventoryView({ channelId }: { channelId?: string }) {
                             <button
                               type="button"
                               onClick={() => setCurrentPage(pNum)}
-                              className={`min-w-8 h-8 px-2 rounded-lg text-xs font-semibold transition cursor-pointer ${
-                                safePage === pNum
-                                  ? 'bg-brand-600 text-white shadow-md shadow-brand-600/30'
-                                  : 'bg-slate-800/60 hover:bg-slate-800 text-slate-400 hover:text-white border border-slate-700/60'
-                              }`}
+                              className={`min-w-8 h-8 px-2 rounded-lg text-xs font-semibold transition cursor-pointer ${safePage === pNum
+                                ? 'bg-brand-600 text-white shadow-md shadow-brand-600/30'
+                                : 'bg-slate-800/60 hover:bg-slate-800 text-slate-400 hover:text-white border border-slate-700/60'
+                                }`}
                             >
                               {pNum}
                             </button>
@@ -1616,9 +1671,8 @@ export function InventoryView({ channelId }: { channelId?: string }) {
                       return (
                         <div
                           key={ch.connectionId}
-                          className={`p-4 rounded-2xl border-2 transition flex flex-col justify-between ${
-                            conf.enabled ? badge.borderActive : badge.borderInactive
-                          }`}
+                          className={`p-4 rounded-2xl border-2 transition flex flex-col justify-between ${conf.enabled ? badge.borderActive : badge.borderInactive
+                            }`}
                         >
                           <div>
                             {/* Store Header */}
@@ -1640,11 +1694,10 @@ export function InventoryView({ channelId }: { channelId?: string }) {
                                     },
                                   }));
                                 }}
-                                className={`w-6 h-6 rounded-md flex items-center justify-center border transition cursor-pointer ${
-                                  conf.enabled
-                                    ? 'bg-emerald-600 border-emerald-500 text-white shadow-sm'
-                                    : 'bg-slate-800 border-slate-700 text-transparent'
-                                }`}
+                                className={`w-6 h-6 rounded-md flex items-center justify-center border transition cursor-pointer ${conf.enabled
+                                  ? 'bg-emerald-600 border-emerald-500 text-white shadow-sm'
+                                  : 'bg-slate-800 border-slate-700 text-transparent'
+                                  }`}
                                 title={conf.enabled ? 'Deselect store' : 'Select store for master sync'}
                               >
                                 <Check className="w-4 h-4 stroke-[3]" />
@@ -1983,11 +2036,10 @@ export function InventoryView({ channelId }: { channelId?: string }) {
                                             },
                                           }));
                                         }}
-                                        className={`px-2 py-0.5 rounded text-[10px] font-bold border transition cursor-pointer ${
-                                          isCurrent
-                                            ? 'bg-emerald-600 border-emerald-500 text-white shadow-sm'
-                                            : 'bg-slate-800 border-slate-700 text-slate-300 hover:bg-slate-700 hover:text-white'
-                                        }`}
+                                        className={`px-2 py-0.5 rounded text-[10px] font-bold border transition cursor-pointer ${isCurrent
+                                          ? 'bg-emerald-600 border-emerald-500 text-white shadow-sm'
+                                          : 'bg-slate-800 border-slate-700 text-slate-300 hover:bg-slate-700 hover:text-white'
+                                          }`}
                                       >
                                         {preset}%
                                       </button>
@@ -2029,11 +2081,10 @@ export function InventoryView({ channelId }: { channelId?: string }) {
                                   Store VAT Policy
                                 </span>
                                 <span
-                                  className={`font-mono font-bold text-[10px] px-2 py-0.5 rounded border ${
-                                    vatEnabled
-                                      ? 'bg-violet-950/70 text-violet-300 border-violet-700/70'
-                                      : 'bg-slate-800 text-slate-500 border-slate-700'
-                                  }`}
+                                  className={`font-mono font-bold text-[10px] px-2 py-0.5 rounded border ${vatEnabled
+                                    ? 'bg-violet-950/70 text-violet-300 border-violet-700/70'
+                                    : 'bg-slate-800 text-slate-500 border-slate-700'
+                                    }`}
                                 >
                                   {vatEnabled ? `Auto +${vatRate}%` : 'No Store VAT (0%)'}
                                 </span>
@@ -2262,11 +2313,10 @@ export function InventoryView({ channelId }: { channelId?: string }) {
                                 {ch.channelType}
                               </span>
                               <span
-                                className={`px-1.5 py-0.5 rounded text-[9px] font-mono font-bold border ${
-                                  ch.storeVatEnabled
-                                    ? 'bg-violet-950/70 text-violet-300 border-violet-700/70'
-                                    : 'bg-slate-900 text-slate-500 border-slate-800'
-                                }`}
+                                className={`px-1.5 py-0.5 rounded text-[9px] font-mono font-bold border ${ch.storeVatEnabled
+                                  ? 'bg-violet-950/70 text-violet-300 border-violet-700/70'
+                                  : 'bg-slate-900 text-slate-500 border-slate-800'
+                                  }`}
                               >
                                 {ch.storeVatEnabled ? `VAT ${ch.storeVatRate || 0}%` : 'No VAT'}
                               </span>
@@ -2315,17 +2365,17 @@ export function InventoryView({ channelId }: { channelId?: string }) {
                               onClick={() => handleSyncSingleMappedChannel(ch, false)}
                               className="flex items-center justify-center gap-2 text-xs font-bold px-4 py-2 rounded-xl bg-brand-600 hover:bg-brand-500 text-white transition shadow-lg shadow-brand-600/20 cursor-pointer disabled:opacity-50 shrink-0"
                             >
-                            {isChannelSyncing && syncingStoreId === ch.connectionId ? (
-                              <>
-                                <RefreshCw className="w-3.5 h-3.5 animate-spin" />
-                                <span>Syncing with {ch.name}...</span>
-                              </>
-                            ) : (
-                              <>
-                                <RefreshCw className="w-3.5 h-3.5" />
-                                <span>Sync with {ch.name}</span>
-                              </>
-                            )}
+                              {isChannelSyncing && syncingStoreId === ch.connectionId ? (
+                                <>
+                                  <RefreshCw className="w-3.5 h-3.5 animate-spin" />
+                                  <span>Syncing with {ch.name}...</span>
+                                </>
+                              ) : (
+                                <>
+                                  <RefreshCw className="w-3.5 h-3.5" />
+                                  <span>Sync with {ch.name}</span>
+                                </>
+                              )}
                             </button>
                           </div>
                         </div>
@@ -2433,8 +2483,8 @@ export function InventoryView({ channelId }: { channelId?: string }) {
                     const vStorePrices = Array.isArray(v.storePrices) ? v.storePrices : [];
                     return (
                       <tr key={v._id || v.sku} className="hover:bg-slate-800/40">
-                        <td className="py-2.5 px-3 font-medium text-slate-200 max-w-[230px]">
-                          <div className="truncate" title={decodeHtmlText(v.variantTitle)}>
+                        <td className="py-2.5 px-3 font-medium text-slate-200 min-w-[240px] max-w-[360px]">
+                          <div className="leading-snug break-words" title={decodeHtmlText(v.variantTitle)}>
                             {decodeHtmlText(v.variantTitle)}
                           </div>
                         </td>
@@ -2465,15 +2515,55 @@ export function InventoryView({ channelId }: { channelId?: string }) {
                           )}
                         </td>
                         <td className="py-2.5 px-3 text-center">
-                          {v.isDataChanged ? (
-                            <span className="px-2 py-0.5 rounded bg-amber-950/70 text-amber-300 border border-amber-800/70 text-[10px] font-bold">
-                              Needs Sync
-                            </span>
-                          ) : (
-                            <span className="px-2 py-0.5 rounded bg-emerald-950/60 text-emerald-400 border border-emerald-800/50 text-[10px] font-bold">
-                              In Sync
-                            </span>
-                          )}
+                          {(() => {
+                            const scopedCh = channelId
+                              ? (v.channels || []).find((c) => String(c.connectionId) === String(channelId))
+                              : null;
+                            const isMappedVar = channelId
+                              ? Boolean(scopedCh?.isMapped)
+                              : (v.channels || []).some((c) => c.isMapped);
+                            const isEndedVar = channelId
+                              ? Boolean(scopedCh?.isEndedOnChannel)
+                              : ((v.channels || []).some((c) => c.isEndedOnChannel) && !(v.channels || []).some((c) => c.isMapped && !c.isEndedOnChannel));
+                            const storeQtyDiff =
+                              scopedCh &&
+                              typeof scopedCh.channelStock === 'number' &&
+                              scopedCh.channelStock !== v.trackedStock;
+
+                            if (isEndedVar) {
+                              return (
+                                <span className="px-2 py-0.5 rounded bg-amber-950/70 text-amber-300 border border-amber-800/70 text-[10px] font-bold">
+                                  Ended on Store
+                                </span>
+                              );
+                            }
+                            if (!isMappedVar || v.isNeverSynced) {
+                              return (
+                                <span className="px-2 py-0.5 rounded bg-slate-800 text-amber-300 border border-slate-700 text-[10px] font-bold">
+                                  Not Mapped
+                                </span>
+                              );
+                            }
+                            if (v.isDataChanged) {
+                              return (
+                                <span className="px-2 py-0.5 rounded bg-amber-950/70 text-amber-300 border border-amber-800/70 text-[10px] font-bold">
+                                  Needs Sync
+                                </span>
+                              );
+                            }
+                            return (
+                              <div className="inline-flex flex-col items-center gap-0.5">
+                                <span className="px-2 py-0.5 rounded bg-emerald-950/60 text-emerald-400 border border-emerald-800/50 text-[10px] font-bold">
+                                  In Sync
+                                </span>
+                                {storeQtyDiff && (
+                                  <span className="text-[10px] font-mono text-amber-300">
+                                    Store: {scopedCh!.channelStock}
+                                  </span>
+                                )}
+                              </div>
+                            );
+                          })()}
                         </td>
                         <td className="py-2.5 px-3 text-right">
                           <div className="inline-flex items-center gap-1.5">

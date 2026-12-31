@@ -77,6 +77,65 @@ export function formatCleanVariationTitle(params: {
   return cleanParent || suffix || params.sku || 'Variation';
 }
 
+export function extractVariationSpecificsFromMappings(mappings: any[]): Record<string, string> | undefined {
+  for (const m of mappings || []) {
+    const chProd: any = m?.channelProductId;
+    const specs =
+      chProd?.rawPayload?.variationSpecifics ||
+      chProd?.rawPayload?.ebayItem?.variationSpecifics;
+    if (specs && typeof specs === 'object' && Object.keys(specs).length > 0) {
+      return specs;
+    }
+  }
+  return undefined;
+}
+
+/**
+ * Format a variation row name matching eBay Seller Hub ("Capacity: ...; Pack Size: ...")
+ * without repeating the long parent listing title inside multi-variation popups.
+ */
+export function formatVariationDisplayName(params: {
+  parentTitle: string;
+  variationTitle?: string;
+  variationSpecifics?: Record<string, string>;
+  sku?: string;
+  isMultiVariant?: boolean;
+}): string {
+  const { parentTitle, variationTitle, variationSpecifics, sku, isMultiVariant = true } = params;
+  if (isMultiVariant && variationSpecifics && typeof variationSpecifics === 'object') {
+    const pairs = Object.entries(variationSpecifics)
+      .filter(([k, v]) => k && v)
+      .map(([k, v]) => `${decodeHtmlEntities(String(k))}: ${decodeHtmlEntities(String(v))}`);
+    if (pairs.length > 0) {
+      return pairs.join('; ');
+    }
+  }
+
+  const cleanParent = decodeHtmlEntities(parentTitle || '');
+  let cleanVar = decodeHtmlEntities(variationTitle || '');
+  if (isMultiVariant && cleanParent && cleanVar) {
+    while (cleanVar.toLowerCase().startsWith(cleanParent.toLowerCase())) {
+      const remainder = cleanVar.slice(cleanParent.length).replace(/^[\s\-:|–—]+/, '').trim();
+      if (!remainder) break;
+      cleanVar = remainder;
+    }
+    const bracketMatch = cleanVar.match(/\[([^\]]+)\]\s*$/);
+    if (bracketMatch && bracketMatch[1]) {
+      return bracketMatch[1].trim();
+    }
+    if (cleanVar && cleanVar.toLowerCase() !== cleanParent.toLowerCase()) {
+      return cleanVar;
+    }
+  }
+
+  return formatCleanVariationTitle({
+    parentTitle: cleanParent,
+    variationTitle: cleanVar,
+    variationSpecifics,
+    sku,
+  });
+}
+
 /**
  * Derive a deterministic, collision-free variant SKU when an eBay variation has no explicit Seller Hub <SKU>,
  * preferring variation specifics / title slug + deterministic short hash when truncated or title-derived.

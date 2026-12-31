@@ -551,9 +551,20 @@ export class EbayIngestionService {
         }
       }
 
-      if (mapping.status === MappingStatus.UNMAPPED) {
+      const isManualUnmap = Boolean(
+        channelProduct?.rawPayload?.platformDeletedAt ||
+        channelProduct?.rawPayload?.unmappedAt ||
+        (mapping.unmappedReason && /manual|user|reset|deleted from platform/i.test(mapping.unmappedReason))
+      );
+      const isAutoStaleUnmap = Boolean(
+        mapping.unmappedReason &&
+        /stale mapping reconciled|not active on ebay|listing ended or removed/i.test(mapping.unmappedReason)
+      );
+
+      if (mapping.status === MappingStatus.UNMAPPED && (isManualUnmap || !isAutoStaleUnmap)) {
         logger.info(`[eBay Ingestion] Preserving UNMAPPED status for SKU ${cleanSku} without auto-remapping.`);
       } else {
+        const wasAutoUnmapped = mapping.status === MappingStatus.UNMAPPED;
         mapping.canonicalProductId = canonicalProduct._id;
         mapping.canonicalVariantId = variant._id;
         mapping.channelConnectionId = connection._id;
@@ -567,6 +578,12 @@ export class EbayIngestionService {
         mapping.unmappedAt = undefined;
         mapping.unmappedReason = undefined;
         await mapping.save();
+        if (wasAutoUnmapped && mongoose.connection.readyState === 1) {
+          await ProductMapping.updateOne(
+            { _id: mapping._id },
+            { $unset: { unmappedAt: 1, unmappedReason: 1 } }
+          );
+        }
       }
     } else {
       try {

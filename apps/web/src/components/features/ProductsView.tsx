@@ -1875,11 +1875,25 @@ export function ProductsView({ channelId }: { channelId?: string }) {
                                         ? 'bg-emerald-950/70 text-emerald-300 border-emerald-800/60'
                                         : 'bg-sky-950/70 text-sky-300 border-sky-800/60'
                                   }`}
-                                  title={`${sp.channelName}: ${
-                                    sp.priceMax > sp.priceMin
-                                      ? `${format(sp.priceMin)} – ${format(sp.priceMax)}`
-                                      : format(sp.price)
-                                  }`}
+                                  title={(() => {
+                                    const cd = (p.channelDetails || []).find(
+                                      (d: any) => String(d.channelConnectionId) === String(sp.channelConnectionId)
+                                    );
+                                    const baseSummary = `${sp.channelName}: ${
+                                      sp.priceMax > sp.priceMin
+                                        ? `${format(sp.priceMin)} – ${format(sp.priceMax)}`
+                                        : format(sp.price)
+                                    }`;
+                                    if (!cd) return baseSummary;
+                                    const parts = [
+                                      `Base ${format(cd.previousBasePrice ?? p.defaultRetailPrice ?? 0)}`,
+                                      cd.previousProfit > 0 ? `+Profit ${format(cd.previousProfit)}` : null,
+                                      cd.previousShippingCharge > 0 ? `+Ship ${format(cd.previousShippingCharge)}` : null,
+                                      `+Fee ${cd.previousMarkupPercent ?? 0}%`,
+                                      cd.previousVatEnabled ? `+VAT ${cd.previousVatRate ?? 0}%` : null,
+                                    ].filter(Boolean);
+                                    return `${baseSummary} (${parts.join(' ')})`;
+                                  })()}
                                 >
                                   <span>{sp.channelType === 'EBAY' ? 'eBay' : sp.channelType === 'SHOPIFY' ? 'Shopify' : sp.channelName}</span>
                                   {sp.isOutOfSync && <span>&bull; Out of Sync</span>}
@@ -3748,8 +3762,8 @@ export function ProductsView({ channelId }: { channelId?: string }) {
                     const vStorePrices: any[] = Array.isArray(v.storePrices) ? v.storePrices : [];
                     return (
                       <tr key={v._id || v.sku} className="hover:bg-slate-800/40">
-                        <td className="py-2.5 px-3 font-medium text-slate-200 max-w-[230px]">
-                          <div className="truncate" title={decodeHtmlText(v.title)}>
+                        <td className="py-2.5 px-3 font-medium text-slate-200 min-w-[240px] max-w-[360px]">
+                          <div className="leading-snug break-words" title={decodeHtmlText(v.title)}>
                             {decodeHtmlText(v.title)}
                           </div>
                         </td>
